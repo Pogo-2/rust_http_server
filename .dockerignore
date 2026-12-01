@@ -1,0 +1,10 @@
+target/
+.git/
+.gitignore
+.dockerignore
+Dockerfile
+compose.yaml
+README.md
+tests/
+.env
+.env.example

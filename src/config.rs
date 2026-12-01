@@ -8,19 +8,35 @@ pub struct Config {
     pub addr: String,
     /// Directory that static assets (and later `.wasm` files) are served from.
     pub static_dir: PathBuf,
+    /// PostHog project token (`phc_...`). When `None`, logs go to stdout only.
+    pub posthog_token: Option<String>,
+    /// Full OTLP/HTTP logs URL for PostHog, including the `/i/v1/logs` path.
+    pub posthog_logs_endpoint: String,
+    /// `service.name` attached to every exported log.
+    pub service_name: String,
 }
 
 impl Config {
     /// Build config from environment variables, falling back to defaults.
     ///
-    /// - `HTTP_ADDR`  (default `127.0.0.1:8080`)
-    /// - `STATIC_DIR` (default `static`)
+    /// - `HTTP_ADDR`             (default `127.0.0.1:8080`)
+    /// - `STATIC_DIR`            (default `static`)
+    /// - `POSTHOG_PROJECT_TOKEN` (default: unset, PostHog export disabled)
+    /// - `POSTHOG_LOGS_ENDPOINT` (default `https://us.i.posthog.com/i/v1/logs`)
+    /// - `OTEL_SERVICE_NAME`     (default `rust_http_server`)
     pub fn from_env() -> Self {
         Self {
             addr: env::var("HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
             static_dir: env::var("STATIC_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("static")),
+            posthog_token: env::var("POSTHOG_PROJECT_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
+            posthog_logs_endpoint: env::var("POSTHOG_LOGS_ENDPOINT")
+                .unwrap_or_else(|_| "https://us.i.posthog.com/i/v1/logs".to_string()),
+            service_name: env::var("OTEL_SERVICE_NAME")
+                .unwrap_or_else(|_| "rust_http_server".to_string()),
         }
     }
 }

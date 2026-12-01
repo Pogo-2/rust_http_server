@@ -1,0 +1,18 @@
+services:
+  web:
+    build: .
+    image: rust_http_server
+    ports:
+      - "8080:8080"          # host:container
+    # PostHog token and other secrets/settings. Optional: the server still runs
+    # (stdout logging only) if .env doesn't exist.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HTTP_ADDR: "0.0.0.0:8080"
+      STATIC_DIR: "/app/static"
+    # Small init process so `docker compose down` / Ctrl+C stop the server
+    # immediately instead of waiting for the 10s kill timeout.
+    init: true
+    restart: unless-stopped
