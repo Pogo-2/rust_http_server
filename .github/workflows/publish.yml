@@ -55,6 +55,19 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # TEMPORARY diagnostic: shows the identity claims AWS checks against the
+      # role's trust policy. Prints only the claims, never the token itself.
+      # Remove once signing in works.
+      - name: Show OIDC token claims (debug)
+        run: |
+          set -euo pipefail
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          payload=$(echo "$token" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
+          echo "$payload" | base64 -d | jq '{sub, aud, repository, ref, event_name, job_workflow_ref}'
+
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v6
         with:
