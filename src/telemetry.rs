@@ -34,7 +34,9 @@ impl Drop for Telemetry {
 /// Install the global logger. Call once, at the start of `main`.
 pub fn init(config: &Config) -> Telemetry {
     // Log level comes from RUST_LOG (e.g. "debug", "info,rust_http_server=debug").
+    // Colours only when writing to a real terminal (not `docker logs` or a file).
     let stdout_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
 
     let Some(token) = config.posthog_token.as_deref() else {

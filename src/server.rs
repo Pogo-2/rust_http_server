@@ -1,5 +1,9 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
 
 use tracing::{error, info, warn};
 
@@ -7,18 +11,26 @@ use crate::config::Config;
 
 /// Start the server and handle connections until the process exits.
 ///
-/// This is a minimal std-only placeholder: it answers every request with a
-/// plain-text "hello". Static file / WebAssembly serving will be added later.
+/// Serves files from `config.static_dir`. Each connection is handled on its
+/// own thread, so a slow client doesn't block everyone else.
 pub fn run(config: &Config) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
 
+    let static_dir = Arc::new(config.static_dir.clone());
+    if !static_dir.is_dir() {
+        warn!(dir = %static_dir.display(), "static directory does not exist");
+    }
+
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(e) = handle_connection(stream) {
-                    warn!(error = %e, "connection error");
-                }
+                let static_dir = Arc::clone(&static_dir);
+                thread::spawn(move || {
+                    if let Err(e) = handle_connection(stream, &static_dir) {
+                        warn!(error = %e, "connection error");
+                    }
+                });
             }
             Err(e) => error!(error = %e, "accept error"),
         }
@@ -26,23 +38,351 @@ pub fn run(config: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
+/// What gets sent after the headers.
+enum Body {
+    /// A small in-memory body (error messages).
+    Bytes(Vec<u8>),
+    /// `len` bytes of a file starting at `start`, streamed from disk in chunks
+    /// so large files (audio) never have to be held in memory.
+    File { file: File, start: u64, len: u64 },
+}
+
+impl Body {
+    fn len(&self) -> u64 {
+        match self {
+            Body::Bytes(b) => b.len() as u64,
+            Body::File { len, .. } => *len,
+        }
+    }
+}
+
+struct Response {
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    body: Body,
+    /// Extra header lines, each without the trailing CRLF.
+    headers: Vec<String>,
+}
+
+impl Response {
+    fn text(status: u16, reason: &'static str, body: &str) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "text/plain; charset=utf-8",
+            body: Body::Bytes(body.as_bytes().to_vec()),
+            headers: Vec::new(),
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
     let mut reader = BufReader::new(&stream);
+
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(()); // client connected and closed without sending anything
+    }
+    // Read the request headers. Only `Range` is used, for streaming media.
+    let mut range = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("range")
+        {
+            range = Some(value.trim().to_string());
+        }
+    }
 
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("-");
-    let path = parts.next().unwrap_or("-");
-    info!(method, path, peer = ?peer, status = 200, "request");
+    let method = parts.next().unwrap_or("-").to_string();
+    let target = parts.next().unwrap_or("-").to_string();
 
-    let body = "Hello from rust_http_server\n";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+    let mut response = match method.as_str() {
+        "GET" | "HEAD" => serve_static(static_dir, &target, range.as_deref()),
+        _ => Response::text(405, "Method Not Allowed", "method not allowed\n"),
+    };
+
+    info!(
+        method = %method,
+        path = %target,
+        peer = ?peer,
+        status = response.status,
+        bytes = response.body.len(),
+        range = range.as_deref().unwrap_or(""),
+        "request"
     );
-    stream.write_all(response.as_bytes())?;
+
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        response.status,
+        response.reason,
+        response.content_type,
+        response.body.len()
+    );
+    if response.status == 405 {
+        head.push_str("Allow: GET, HEAD\r\n");
+    }
+    for h in &response.headers {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes())?;
+    if method != "HEAD" {
+        match &mut response.body {
+            Body::Bytes(b) => stream.write_all(b)?,
+            Body::File { file, start, len } => {
+                file.seek(SeekFrom::Start(*start))?;
+                io::copy(&mut file.take(*len), &mut stream)?;
+            }
+        }
+    }
     stream.flush()
+}
+
+/// Parse a single-range `Range: bytes=...` header against a file of `size`
+/// bytes. Returns the inclusive byte range, `Some(Err(()))` if the range can't
+/// be satisfied, or `None` to ignore the header and send the whole file
+/// (malformed, or several ranges, which browsers don't need for media).
+fn parse_range(header: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header.strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let range = if a.is_empty() {
+        // "bytes=-500": the last 500 bytes.
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || size == 0 {
+            return Some(Err(()));
+        }
+        (size.saturating_sub(n), size - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() {
+            size.saturating_sub(1)
+        } else {
+            b.parse::<u64>().ok()?.min(size.saturating_sub(1))
+        };
+        if start >= size || end < start {
+            return Some(Err(()));
+        }
+        (start, end)
+    };
+    Some(Ok(range))
+}
+
+/// How long browsers may cache a file without checking back.
+fn cache_control(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        // Big media that doesn't change between deploys: cache for a week.
+        Some("webm") | Some("m4a") | Some("mp3") | Some("ogg") => {
+            "Cache-Control: public, max-age=604800"
+        }
+        // Everything else: always check for a newer version.
+        _ => "Cache-Control: no-cache",
+    }
+}
+
+/// Map a request path like `/js/main.js?v=2` to a file under `static_dir`.
+fn serve_static(static_dir: &Path, target: &str, range: Option<&str>) -> Response {
+    let not_found = || Response::text(404, "Not Found", "not found\n");
+
+    let path = target.split(['?', '#']).next().unwrap_or("/");
+    let Some(decoded) = percent_decode(path) else {
+        return Response::text(400, "Bad Request", "bad request\n");
+    };
+
+    // Build the relative path from normal segments only. Anything like `..`,
+    // a drive prefix or a backslash is rejected so requests can't escape
+    // the static directory.
+    let mut rel = PathBuf::new();
+    for segment in decoded.split('/').filter(|s| !s.is_empty()) {
+        if segment.contains('\\') || segment.contains(':') {
+            return not_found();
+        }
+        let mut comps = Path::new(segment).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(c)), None) => rel.push(c),
+            _ => return not_found(),
+        }
+    }
+
+    let mut file = static_dir.join(&rel);
+    if file.is_dir() {
+        file.push("index.html");
+    }
+
+    let Ok(handle) = File::open(&file) else {
+        return not_found();
+    };
+    let size = match handle.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return not_found(),
+    };
+
+    let mut headers = vec![
+        "Accept-Ranges: bytes".to_string(),
+        cache_control(&file).to_string(),
+    ];
+    match range.and_then(|r| parse_range(r, size)) {
+        Some(Ok((start, end))) => {
+            headers.push(format!("Content-Range: bytes {start}-{end}/{size}"));
+            Response {
+                status: 206,
+                reason: "Partial Content",
+                content_type: content_type(&file),
+                body: Body::File {
+                    file: handle,
+                    start,
+                    len: end - start + 1,
+                },
+                headers,
+            }
+        }
+        Some(Err(())) => {
+            let mut r = Response::text(416, "Range Not Satisfiable", "range not satisfiable\n");
+            r.headers.push(format!("Content-Range: bytes */{size}"));
+            r
+        }
+        None => Response {
+            status: 200,
+            reason: "OK",
+            content_type: content_type(&file),
+            body: Body::File {
+                file: handle,
+                start: 0,
+                len: size,
+            },
+            headers,
+        },
+    }
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        // Browsers require this exact type for WebAssembly.instantiateStreaming.
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("webm") => "audio/webm",
+        Some("m4a") => "audio/mp4",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("glsl") | Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Decode `%XX` escapes. Returns `None` for malformed escapes or invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_percent_escapes() {
+        assert_eq!(percent_decode("/a%20b").as_deref(), Some("/a b"));
+        assert_eq!(percent_decode("/bad%2"), None);
+    }
+
+    #[test]
+    fn rejects_traversal() {
+        let dir = Path::new("static");
+        for t in [
+            "/../Cargo.toml",
+            "/%2e%2e/Cargo.toml",
+            "/..%2fCargo.toml",
+            "/C:/Windows",
+        ] {
+            assert_eq!(serve_static(dir, t, None).status, 404, "{t}");
+        }
+    }
+
+    #[test]
+    fn wasm_mime_type() {
+        assert_eq!(content_type(Path::new("x.wasm")), "application/wasm");
+    }
+
+    #[test]
+    fn parses_ranges() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=500-", 1000), Some(Ok((500, 999))));
+        assert_eq!(parse_range("bytes=-100", 1000), Some(Ok((900, 999))));
+        assert_eq!(parse_range("bytes=900-5000", 1000), Some(Ok((900, 999)))); // end clamped
+        assert_eq!(parse_range("bytes=1000-", 1000), Some(Err(()))); // past the end
+        assert_eq!(parse_range("bytes=0-1,5-9", 1000), None); // multiple: send whole file
+        assert_eq!(parse_range("items=0-1", 1000), None);
+    }
+
+    #[test]
+    fn serves_partial_content() {
+        let dir = std::env::temp_dir().join(format!("rhs-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.webm"), b"0123456789").unwrap();
+
+        let full = serve_static(&dir, "/a.webm", None);
+        assert_eq!((full.status, full.body.len()), (200, 10));
+        assert_eq!(full.content_type, "audio/webm");
+
+        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"));
+        assert_eq!((part.status, part.body.len()), (206, 4));
+        assert!(
+            part.headers
+                .iter()
+                .any(|h| h == "Content-Range: bytes 2-5/10")
+        );
+        if let Body::File { file, start, len } = &mut part.body {
+            let mut buf = String::new();
+            file.seek(SeekFrom::Start(*start)).unwrap();
+            file.take(*len).read_to_string(&mut buf).unwrap();
+            assert_eq!(buf, "2345");
+        } else {
+            panic!("expected a file body");
+        }
+
+        assert_eq!(serve_static(&dir, "/a.webm", Some("bytes=50-")).status, 416);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

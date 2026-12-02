@@ -1,17 +1,25 @@
 # rust_http_server
 
-A small HTTP server in Rust. The long-term goal is to serve WebAssembly and other static assets.
+A small HTTP server in Rust for static sites. It serves whatever folder its
+`STATIC_DIR` setting points at, with the details websites need: correct MIME
+types (including `application/wasm`), HTTP range requests for streaming audio
+and video, sensible caching, and logs that can be sent to PostHog.
+
+The server knows nothing about any particular site. Sites live in their own
+repos and use this server to host them, for example
+[`skye-site`](../skye-site).
 
 ## Layout
 
 ```
 src/
-  main.rs     # thin entry point
-  lib.rs      # library root (testable logic lives here)
-  config.rs   # env-based configuration
-  server.rs   # TCP listener + request handling (placeholder)
-static/       # files to be served (HTML, .wasm, etc.)
-tests/        # integration tests
+  main.rs             # thin entry point
+  lib.rs              # library root (testable logic lives here)
+  config.rs           # env-based configuration
+  server.rs           # static file serving
+  telemetry.rs        # logging to stdout + PostHog (OpenTelemetry)
+static/               # placeholder page, served when no site is configured
+tests/                # integration tests
 ```
 
 ## Run
@@ -21,28 +29,69 @@ cargo run
 # then visit http://127.0.0.1:8080
 ```
 
+With no configuration it serves the placeholder page in `static/`.
+
+## Serving a site
+
+Point `STATIC_DIR` at the site's folder:
+
+```powershell
+$env:STATIC_DIR = "C:\path\to\my-site\static"
+cargo run --release
+```
+
+Sites usually wrap this in a script; `skye-site` has `./scripts/serve.ps1`,
+which runs this server from the sibling folder.
+
+**With Docker**, a site builds on this server's image and replaces its
+placeholder page with its own files:
+
+```dockerfile
+FROM rust_http_server:latest
+USER root
+RUN rm -rf /app/static
+COPY static /app/static
+USER app
+```
+
+Or, for quick tests, mount a folder over it:
+
+```sh
+docker run --rm --init -p 8080:8080 -v /path/to/my-site:/app/static rust_http_server
+```
+
+### What the server does with files
+
+- **Paths:** `/` and any folder serve that folder's `index.html`. Query
+  strings and `#fragments` are ignored. `..`, drive letters and backslashes
+  are rejected, so requests can't escape the static folder.
+- **MIME types:** HTML, JS, CSS, JSON, WebAssembly, SVG, PNG, JPEG, WebP,
+  icons, WebM, M4A, MP3 and Ogg get their proper `Content-Type`. Anything
+  else is sent as `application/octet-stream`.
+- **Range requests:** `Range: bytes=...` gets a `206 Partial Content`, which
+  browsers rely on to stream and seek audio and video. Files are streamed
+  from disk in chunks, never loaded into memory whole.
+- **Caching:** audio and video (`.webm`, `.m4a`, `.mp3`, `.ogg`) may be
+  cached by browsers for a week. Everything else is sent with
+  `Cache-Control: no-cache`, so changes show up on the next refresh.
+- **Concurrency:** each connection gets its own thread.
+
 ## Docker
 
-With Docker Compose:
+The image contains just the server and its placeholder page:
 
 ```sh
-docker compose up --build
-# then visit http://localhost:8080
-```
-
-Or with plain Docker:
-
-```sh
-docker build -t rust_http_server .
+docker build -t rust_http_server:latest .
 docker run --rm --init -p 8080:8080 rust_http_server
+# or: docker compose up --build
 ```
 
-- The image is built in two stages. A Rust image compiles a release binary,
-  and only that binary and `static/` are copied into a slim Debian image. The
-  server runs there as a non-root user.
-- Inside the container, `HTTP_ADDR` defaults to `0.0.0.0:8080` (set in the
-  `Dockerfile`), because `127.0.0.1` would not be reachable from outside the
-  container.
+- The image is built in two stages. A Rust image compiles the server, and
+  only the binary and `static/` are copied into a slim Debian image, where it
+  runs as a non-root user.
+- Inside the container, `HTTP_ADDR` defaults to `0.0.0.0:8080` and
+  `STATIC_DIR` to `/app/static` (set in the `Dockerfile`), because
+  `127.0.0.1` would not be reachable from outside the container.
 - To use a different host port, change the left side of the port mapping, for
   example `-p 3000:8080` or `"3000:8080"` in `compose.yaml`.
 - Settings can be overridden with `-e`, for example
@@ -50,6 +99,9 @@ docker run --rm --init -p 8080:8080 rust_http_server
   the `environment:` section of `compose.yaml`.
 - `--init` (or `init: true` in Compose) makes Ctrl+C and `docker stop` shut
   the server down immediately.
+- **Sharing the image:** sites build on `rust_http_server:latest` from your
+  local Docker. To use it from other machines or CI, push it to a registry
+  (for example `ghcr.io/<you>/rust_http_server`) and point the site at that.
 
 ## Configuration
 
@@ -64,10 +116,6 @@ config file. Every setting has a default, so `cargo run` works with no setup.
 | `POSTHOG_LOGS_ENDPOINT` | `https://us.i.posthog.com/i/v1/logs` | Where logs are sent. Use `https://eu.i.posthog.com/i/v1/logs` for EU Cloud. |
 | `OTEL_SERVICE_NAME` | `rust_http_server` | The `service.name` attached to every log in PostHog. |
 | `RUST_LOG`   | `info`           | Log level: `error`, `warn`, `info`, `debug` or `trace`.             |
-
-> **Note:** `STATIC_DIR` is read but not used yet. Every request currently gets a
-> plain-text "hello" response. It will take effect once static and `.wasm` file
-> serving is added.
 
 ### How it works
 
@@ -119,7 +167,7 @@ logs are also sent to [PostHog Logs](https://posthog.com/docs/logs) using
 OpenTelemetry (OTLP over HTTP). The setup lives in `src/telemetry.rs`.
 
 Each request produces a log with structured fields (`method`, `path`, `peer`,
-`status`), which you can filter on in PostHog.
+`status`, `bytes`, `range`), which you can filter on in PostHog.
 
 ### Setup
 
