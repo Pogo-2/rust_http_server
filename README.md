@@ -7,7 +7,7 @@ and video, sensible caching, and logs that can be sent to PostHog.
 
 The server knows nothing about any particular site. Sites live in their own
 repos and use this server to host them, for example
-[`skye-site`](../skye-site).
+[`personal-site`](../personal-site).
 
 ## Layout
 
@@ -40,7 +40,7 @@ $env:STATIC_DIR = "C:\path\to\my-site\static"
 cargo run --release
 ```
 
-Sites usually wrap this in a script; `skye-site` has `./scripts/serve.ps1`,
+Sites usually wrap this in a script; `personal-site` has `./scripts/serve.ps1`,
 which runs this server from the sibling folder.
 
 **With Docker**, a site builds on this server's image and replaces its
@@ -99,9 +99,23 @@ docker run --rm --init -p 8080:8080 rust_http_server
   the `environment:` section of `compose.yaml`.
 - `--init` (or `init: true` in Compose) makes Ctrl+C and `docker stop` shut
   the server down immediately.
-- **Sharing the image:** sites build on `rust_http_server:latest` from your
-  local Docker. To use it from other machines or CI, push it to a registry
-  (for example `ghcr.io/<you>/rust_http_server`) and point the site at that.
+- **Sharing the image:** sites build on `rust_http_server:latest`, either from
+  your local Docker or from the published image below.
+
+### Published image
+
+On every push to `main`, the **Publish image** workflow
+(`.github/workflows/publish.yml`) runs the tests and clippy, then pushes the
+image to Amazon ECR as `rust_http_server:<commit sha>` and `:latest`. Pull
+requests run the tests only.
+
+It signs in to AWS with OpenID Connect (no stored keys), using these
+repository variables: `AWS_REGION` and `AWS_SERVER_ROLE_ARN`. The ECR
+repository and role are created by the Terraform in `personal-site/infra`;
+see the Deployment section of its README.
+
+Publishing doesn't redeploy sites built on the image: run the site's own
+deploy workflow afterwards to pick up a new server.
 
 ## Configuration
 

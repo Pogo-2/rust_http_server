@@ -1,0 +1,83 @@
+# Test the server, then publish its image to ECR, where sites (such as
+# personal-site) build on top of it.
+#
+# Repository variables (Settings > Secrets and variables > Actions > Variables),
+# printed by `terraform output github_actions_variables` in personal-site/infra:
+#   AWS_REGION           e.g. us-east-1
+#   AWS_SERVER_ROLE_ARN  IAM role this workflow assumes via OIDC
+#
+# Publishing a new server image doesn't redeploy the site. Run the site's
+# Deploy workflow afterwards to pick it up.
+name: Publish image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REPOSITORY: rust_http_server
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+  publish:
+    name: Publish to ECR
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # to request the OIDC token for AWS
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_SERVER_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Sign in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push the server image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: echo "### Published \`${REPOSITORY}:${GITHUB_SHA::7}\` (and \`:latest\`)" >> "$GITHUB_STEP_SUMMARY"

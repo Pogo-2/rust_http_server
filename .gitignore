@@ -1,2 +1,24 @@
+# ---- Build output -------------------------------------------------------------
 /target
+
+# ---- Secrets and local settings ------------------------------------------------
+# Environment files hold tokens (e.g. POSTHOG_PROJECT_TOKEN). Only the
+# example template is committed.
 .env
+.env.*
+!.env.example
+
+# Keys, certificates and cloud credentials, should any ever land here.
+*.pem
+*.key
+*.p12
+*.pfx
+.aws/
+
+# ---- Editors and OS ----------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

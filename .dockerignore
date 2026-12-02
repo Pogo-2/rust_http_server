@@ -8,3 +8,4 @@ README.md
 tests/
 .env
 .env.example
+.env.*
