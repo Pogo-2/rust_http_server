@@ -38,23 +38,6 @@ pub fn run(config: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Headers sent with every response, so browsers apply safe defaults.
-/// (securityheaders.com and similar scanners check for these.)
-const SECURITY_HEADERS: &[&str] = &[
-    // Trust the declared Content-Type; never guess.
-    "X-Content-Type-Options: nosniff",
-    // Send only the origin (not the full path) to other sites.
-    "Referrer-Policy: strict-origin-when-cross-origin",
-    // Don't let other sites embed these pages in a frame (clickjacking).
-    "X-Frame-Options: DENY",
-    // Turn off powerful features a static site doesn't need.
-    "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-    // Keep other sites' windows from reaching into ours.
-    "Cross-Origin-Opener-Policy: same-origin",
-    // Browsers only honour this over HTTPS: once seen, use HTTPS for a year.
-    "Strict-Transport-Security: max-age=31536000",
-];
-
 /// What gets sent after the headers.
 enum Body {
     /// A small in-memory body (error messages).
@@ -93,6 +76,23 @@ impl Response {
         }
     }
 }
+
+/// Headers sent with every response, so browsers apply safe defaults.
+/// (securityheaders.com and similar scanners check for these.)
+const SECURITY_HEADERS: &[&str] = &[
+    // Trust the declared Content-Type; never guess.
+    "X-Content-Type-Options: nosniff",
+    // Send only the origin (not the full path) to other sites.
+    "Referrer-Policy: strict-origin-when-cross-origin",
+    // Don't let other sites embed these pages in a frame (clickjacking).
+    "X-Frame-Options: DENY",
+    // Turn off powerful features a static site doesn't need.
+    "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    // Keep other sites' windows from reaching into ours.
+    "Cross-Origin-Opener-Policy: same-origin",
+    // Browsers only honour this over HTTPS: once seen, use HTTPS for a year.
+    "Strict-Transport-Security: max-age=31536000",
+];
 
 fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
