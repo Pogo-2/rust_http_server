@@ -343,7 +343,7 @@ fn serve_static(
     if_none_match: Option<&str>,
     accepts_gzip: bool,
 ) -> Response {
-    let not_found = || Response::text(404, "Not Found", "not found\n");
+    let not_found = || not_found_page(static_dir);
 
     let path = target.split(['?', '#']).next().unwrap_or("/");
     let Some(decoded) = percent_decode(path) else {
@@ -452,6 +452,21 @@ fn serve_static(
             },
             headers,
         },
+    }
+}
+
+/// The site's own `404.html` (at the top of the static folder) if it has
+/// one, so a mistyped link shows a real page; otherwise a short text message.
+fn not_found_page(static_dir: &Path) -> Response {
+    match std::fs::read(static_dir.join("404.html")) {
+        Ok(html) => Response {
+            status: 404,
+            reason: "Not Found",
+            content_type: "text/html; charset=utf-8",
+            body: Body::Bytes(html),
+            headers: vec!["Cache-Control: no-cache".to_string()],
+        },
+        Err(_) => Response::text(404, "Not Found", "not found\n"),
     }
 }
 
@@ -738,6 +753,34 @@ mod tests {
         // No .gz beside the file: the original, with no Vary.
         let b = serve_static(&dir, "/b.js", None, None, true);
         assert!(!has(&b, "Content-Encoding: gzip") && !has(&b, "Vary: Accept-Encoding"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn uses_the_sites_404_page() {
+        let dir = std::env::temp_dir().join(format!("rhs-404-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain = serve_static(&dir, "/missing", None, None, false);
+        assert_eq!(
+            (plain.status, plain.content_type),
+            (404, "text/plain; charset=utf-8")
+        );
+
+        std::fs::write(dir.join("404.html"), b"<h1>Lost?</h1>").unwrap();
+        let page = serve_static(&dir, "/missing", None, None, false);
+        assert_eq!(
+            (page.status, page.content_type),
+            (404, "text/html; charset=utf-8")
+        );
+        assert_eq!(page.body.len(), 14);
+        // Rejected paths get it too.
+        assert_eq!(
+            serve_static(&dir, "/../secret", None, None, false)
+                .body
+                .len(),
+            14
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
