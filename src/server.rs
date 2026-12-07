@@ -161,6 +161,23 @@ impl Response {
     }
 }
 
+/// Headers sent with every response, so browsers apply safe defaults.
+/// (securityheaders.com and similar scanners check for these.)
+const SECURITY_HEADERS: &[&str] = &[
+    // Trust the declared Content-Type; never guess.
+    "X-Content-Type-Options: nosniff",
+    // Send only the origin (not the full path) to other sites.
+    "Referrer-Policy: strict-origin-when-cross-origin",
+    // Don't let other sites embed these pages in a frame (clickjacking).
+    "X-Frame-Options: DENY",
+    // Turn off powerful features a static site doesn't need.
+    "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    // Keep other sites' windows from reaching into ours.
+    "Cross-Origin-Opener-Policy: same-origin",
+    // Browsers only honour this over HTTPS: once seen, use HTTPS for a year.
+    "Strict-Transport-Security: max-age=31536000",
+];
+
 fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
     let (method, target, range, mut response) = match read_head(BufReader::new(&stream)) {
@@ -215,12 +232,16 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
     );
 
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
         response.reason,
         response.content_type,
         response.body.len()
     );
+    for h in SECURITY_HEADERS {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
     if response.status == 405 {
         head.push_str("Allow: GET, HEAD\r\n");
     }
@@ -472,6 +493,29 @@ mod tests {
             "/C:/Windows",
         ] {
             assert_eq!(serve_static(dir, t, None).status, 404, "{t}");
+        }
+    }
+
+    #[test]
+    fn every_response_has_security_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, Path::new("no-such-dir")).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /missing HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        for header in SECURITY_HEADERS {
+            assert!(
+                response.contains(&format!("{header}\r\n")),
+                "missing {header}"
+            );
         }
     }
 
