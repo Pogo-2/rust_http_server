@@ -77,6 +77,8 @@ struct RequestHead {
     range: Option<String>,
     /// The `If-None-Match` header: ETags the browser already has cached.
     if_none_match: Option<String>,
+    /// Whether `Accept-Encoding` allows gzip.
+    accepts_gzip: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -96,6 +98,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     }
     let mut range = None;
     let mut if_none_match = None;
+    let mut accepts_gzip = false;
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -112,6 +115,8 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 range = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("if-none-match") {
                 if_none_match = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("accept-encoding") {
+                accepts_gzip = accepts_encoding(value, "gzip");
             }
         }
     }
@@ -126,6 +131,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         target: parts.next().unwrap_or("-").to_string(),
         range,
         if_none_match,
+        accepts_gzip,
     }))
 }
 
@@ -193,6 +199,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
             target,
             range,
             if_none_match,
+            accepts_gzip,
         })) => {
             let response = match method.as_str() {
                 "GET" | "HEAD" => serve_static(
@@ -200,6 +207,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                     &target,
                     range.as_deref(),
                     if_none_match.as_deref(),
+                    accepts_gzip,
                 ),
                 _ => Response::text(
                     405,
@@ -333,6 +341,7 @@ fn serve_static(
     target: &str,
     range: Option<&str>,
     if_none_match: Option<&str>,
+    accepts_gzip: bool,
 ) -> Response {
     let not_found = || Response::text(404, "Not Found", "not found\n");
 
@@ -361,7 +370,21 @@ fn serve_static(
         file.push("index.html");
     }
 
-    let Ok(handle) = File::open(&file) else {
+    if !file.is_file() {
+        return not_found();
+    }
+    // A precompressed copy (`app.js.gz` beside `app.js`, made at build time)
+    // is sent to browsers that accept gzip. Range requests always get the
+    // original bytes, since ranges refer to them.
+    let gz = gzip_sibling(&file);
+    let send_gz = accepts_gzip && range.is_none() && gz.is_some();
+    let body_path = if send_gz {
+        gz.as_deref().unwrap_or(&file)
+    } else {
+        &file
+    };
+
+    let Ok(handle) = File::open(body_path) else {
         return not_found();
     };
     let (size, modified) = match handle.metadata() {
@@ -369,12 +392,23 @@ fn serve_static(
         _ => return not_found(),
     };
 
-    let etag = etag_for(size, modified);
+    let mut etag = etag_for(size, modified);
+    if send_gz {
+        // A different representation needs a different ETag.
+        etag.insert_str(etag.len() - 1, "-gz");
+    }
     let mut headers = vec![
         "Accept-Ranges: bytes".to_string(),
         cache_control(&file).to_string(),
         format!("ETag: {etag}"),
     ];
+    if gz.is_some() {
+        // Caches must keep the gzip and plain versions apart.
+        headers.push("Vary: Accept-Encoding".to_string());
+    }
+    if send_gz {
+        headers.push("Content-Encoding: gzip".to_string());
+    }
 
     // The browser already has this exact version: answer "not modified" with
     // no body, instead of sending the file again.
@@ -419,6 +453,29 @@ fn serve_static(
             headers,
         },
     }
+}
+
+/// `path` with `.gz` appended, if that file exists.
+fn gzip_sibling(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(".gz");
+    let gz = path.with_file_name(name);
+    gz.is_file().then_some(gz)
+}
+
+/// Whether an `Accept-Encoding` header value allows `coding` (or `*`),
+/// i.e. lists it without `q=0`.
+fn accepts_encoding(header: &str, coding: &str) -> bool {
+    header.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let name = parts.next().unwrap_or("");
+        let refused = parts.any(|p| {
+            p.strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q == 0.0)
+        });
+        (name.eq_ignore_ascii_case(coding) || name == "*") && !refused
+    })
 }
 
 /// A strong ETag from the file's size and modification time. Any deploy that
@@ -503,6 +560,7 @@ mod tests {
                 target: "/a.mp3".into(),
                 range: Some("bytes=0-9".into()),
                 if_none_match: None,
+                accepts_gzip: false,
             }
         );
         assert_eq!(
@@ -543,7 +601,7 @@ mod tests {
             "/..%2fCargo.toml",
             "/C:/Windows",
         ] {
-            assert_eq!(serve_static(dir, t, None, None).status, 404, "{t}");
+            assert_eq!(serve_static(dir, t, None, None, false).status, 404, "{t}");
         }
     }
 
@@ -606,7 +664,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.js"), b"let x = 1;").unwrap();
 
-        let first = serve_static(&dir, "/a.js", None, None);
+        let first = serve_static(&dir, "/a.js", None, None, false);
         assert_eq!(first.status, 200);
         let etag = first
             .headers
@@ -616,25 +674,81 @@ mod tests {
             .to_string();
 
         // Same version cached: 304 with no body, and the ETag again.
-        let again = serve_static(&dir, "/a.js", None, Some(&etag));
+        let again = serve_static(&dir, "/a.js", None, Some(&etag), false);
         assert_eq!((again.status, again.body.len()), (304, 0));
         assert!(again.headers.iter().any(|h| *h == format!("ETag: {etag}")));
         // Listed among others, weak, or *: still a match.
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some(&format!("\"x\", W/{etag}"))).status,
+            serve_static(
+                &dir,
+                "/a.js",
+                None,
+                Some(&format!("\"x\", W/{etag}")),
+                false
+            )
+            .status,
             304
         );
-        assert_eq!(serve_static(&dir, "/a.js", None, Some("*")).status, 304);
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some("*"), false).status,
+            304
+        );
         // A different version: the whole file.
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some("\"old\"")).status,
+            serve_static(&dir, "/a.js", None, Some("\"old\""), false).status,
             200
         );
 
         // Changing the file changes the ETag.
         std::fs::write(dir.join("a.js"), b"let x = 22;").unwrap();
-        assert_eq!(serve_static(&dir, "/a.js", None, Some(&etag)).status, 200);
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some(&etag), false).status,
+            200
+        );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serves_precompressed_gzip_when_accepted() {
+        let dir = std::env::temp_dir().join(format!("rhs-gzip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js"), b"plain plain plain").unwrap();
+        std::fs::write(dir.join("a.js.gz"), b"GZ").unwrap();
+        std::fs::write(dir.join("b.js"), b"no gz here").unwrap();
+        let has = |r: &Response, h: &str| r.headers.iter().any(|x| x == h);
+
+        let gz = serve_static(&dir, "/a.js", None, None, true);
+        assert_eq!((gz.status, gz.body.len()), (200, 2));
+        assert_eq!(gz.content_type, "text/javascript; charset=utf-8");
+        assert!(has(&gz, "Content-Encoding: gzip") && has(&gz, "Vary: Accept-Encoding"));
+
+        let plain = serve_static(&dir, "/a.js", None, None, false);
+        assert_eq!((plain.status, plain.body.len()), (200, 17));
+        assert!(!has(&plain, "Content-Encoding: gzip") && has(&plain, "Vary: Accept-Encoding"));
+
+        // The two versions have different ETags.
+        let etag = |r: &Response| r.headers.iter().find(|h| h.starts_with("ETag")).cloned();
+        assert_ne!(etag(&gz), etag(&plain));
+
+        // Ranges always get the original bytes.
+        let part = serve_static(&dir, "/a.js", Some("bytes=0-4"), None, true);
+        assert_eq!(part.status, 206);
+        assert!(!has(&part, "Content-Encoding: gzip"));
+
+        // No .gz beside the file: the original, with no Vary.
+        let b = serve_static(&dir, "/b.js", None, None, true);
+        assert!(!has(&b, "Content-Encoding: gzip") && !has(&b, "Vary: Accept-Encoding"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_accept_encoding() {
+        assert!(accepts_encoding("gzip, deflate, br", "gzip"));
+        assert!(accepts_encoding("br;q=1.0, GZIP;q=0.5", "gzip"));
+        assert!(accepts_encoding("*", "gzip"));
+        assert!(!accepts_encoding("gzip;q=0", "gzip"));
+        assert!(!accepts_encoding("br, deflate", "gzip"));
+        assert!(!accepts_encoding("", "gzip"));
     }
 
     #[test]
@@ -650,11 +764,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.webm"), b"0123456789").unwrap();
 
-        let full = serve_static(&dir, "/a.webm", None, None);
+        let full = serve_static(&dir, "/a.webm", None, None, false);
         assert_eq!((full.status, full.body.len()), (200, 10));
         assert_eq!(full.content_type, "audio/webm");
 
-        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None);
+        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None, false);
         assert_eq!((part.status, part.body.len()), (206, 4));
         assert!(
             part.headers
@@ -671,7 +785,7 @@ mod tests {
         }
 
         assert_eq!(
-            serve_static(&dir, "/a.webm", Some("bytes=50-"), None).status,
+            serve_static(&dir, "/a.webm", Some("bytes=50-"), None, false).status,
             416
         );
         std::fs::remove_dir_all(&dir).ok();
