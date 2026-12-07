@@ -3,16 +3,31 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use tracing::{error, info, warn};
 
 use crate::config::Config;
 
+/// The most connections handled at once. Beyond this, new connections get a
+/// quick 503 instead of another thread, so a flood of connections can't
+/// exhaust threads or memory.
+const MAX_CONNECTIONS: usize = 256;
+/// The most bytes accepted for the request line and headers together.
+const MAX_HEAD_BYTES: u64 = 16 * 1024;
+/// How long a client may take to send its request (and to send each further
+/// chunk), so idle or deliberately slow connections don't hold a thread forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a single write may block on a client that has stopped reading.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Start the server and handle connections until the process exits.
 ///
 /// Serves files from `config.static_dir`. Each connection is handled on its
-/// own thread, so a slow client doesn't block everyone else.
+/// own thread, so a slow client doesn't block everyone else; at most
+/// `MAX_CONNECTIONS` are handled at once.
 pub fn run(config: &Config) -> std::io::Result<()> {
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
@@ -22,20 +37,89 @@ pub fn run(config: &Config) -> std::io::Result<()> {
         warn!(dir = %static_dir.display(), "static directory does not exist");
     }
 
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                // Timeouts apply to every read and write on this connection.
+                let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    warn!("too many connections; answering 503");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 let static_dir = Arc::clone(&static_dir);
+                let active = Arc::clone(&active);
                 thread::spawn(move || {
                     if let Err(e) = handle_connection(stream, &static_dir) {
                         warn!(error = %e, "connection error");
                     }
+                    active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(e) => error!(error = %e, "accept error"),
         }
     }
     Ok(())
+}
+
+/// The parts of a request this server uses.
+#[derive(Debug, PartialEq)]
+struct RequestHead {
+    method: String,
+    target: String,
+    /// The `Range` header, used for streaming media.
+    range: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum HeadError {
+    /// The client connected and closed without sending anything.
+    Empty,
+    /// The request line and headers were longer than `MAX_HEAD_BYTES`.
+    TooLarge,
+}
+
+/// Read the request line and headers, reading at most `MAX_HEAD_BYTES`.
+fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>> {
+    let mut reader = reader.take(MAX_HEAD_BYTES);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(Err(HeadError::Empty));
+    }
+    let mut range = None;
+    let mut ended = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            ended = true;
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("range")
+        {
+            range = Some(value.trim().to_string());
+        }
+    }
+    // Ran out of budget before the blank line that ends the headers.
+    if !ended && reader.limit() == 0 {
+        return Ok(Err(HeadError::TooLarge));
+    }
+
+    let mut parts = request_line.split_whitespace();
+    Ok(Ok(RequestHead {
+        method: parts.next().unwrap_or("-").to_string(),
+        target: parts.next().unwrap_or("-").to_string(),
+        range,
+    }))
 }
 
 /// What gets sent after the headers.
@@ -79,33 +163,45 @@ impl Response {
 
 fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
-    let mut reader = BufReader::new(&stream);
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(()); // client connected and closed without sending anything
-    }
-    // Read the request headers. Only `Range` is used, for streaming media.
-    let mut range = None;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
+    let (method, target, range, mut response) = match read_head(BufReader::new(&stream)) {
+        Ok(Ok(RequestHead {
+            method,
+            target,
+            range,
+        })) => {
+            let response = match method.as_str() {
+                "GET" | "HEAD" => serve_static(static_dir, &target, range.as_deref()),
+                _ => Response::text(
+                    405,
+                    "Method Not Allowed",
+                    "method not allowed
+",
+                ),
+            };
+            (method, target, range, response)
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("range")
+        Ok(Err(HeadError::Empty)) => return Ok(()),
+        Ok(Err(HeadError::TooLarge)) => (
+            "-".to_string(),
+            "-".to_string(),
+            None,
+            Response::text(
+                431,
+                "Request Header Fields Too Large",
+                "request header fields too large
+",
+            ),
+        ),
+        // Timed out while sending the request: nothing worth answering.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
         {
-            range = Some(value.trim().to_string());
+            return Ok(());
         }
-    }
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("-").to_string();
-    let target = parts.next().unwrap_or("-").to_string();
-
-    let mut response = match method.as_str() {
-        "GET" | "HEAD" => serve_static(static_dir, &target, range.as_deref()),
-        _ => Response::text(405, "Method Not Allowed", "method not allowed\n"),
+        Err(e) => return Err(e),
     };
 
     info!(
@@ -320,6 +416,41 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_request_head() {
+        let req = "GET /a.mp3 HTTP/1.1\r\nHost: x\r\nRange: bytes=0-9\r\n\r\n";
+        let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
+        assert_eq!(
+            head,
+            RequestHead {
+                method: "GET".into(),
+                target: "/a.mp3".into(),
+                range: Some("bytes=0-9".into()),
+            }
+        );
+        assert_eq!(
+            read_head(io::Cursor::new("")).unwrap(),
+            Err(HeadError::Empty)
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_heads() {
+        let huge = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(20_000));
+        assert_eq!(
+            read_head(io::Cursor::new(huge)).unwrap(),
+            Err(HeadError::TooLarge)
+        );
+        let many = format!("GET / HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(5_000));
+        assert_eq!(
+            read_head(io::Cursor::new(many)).unwrap(),
+            Err(HeadError::TooLarge)
+        );
+        // Just under the limit is fine.
+        let ok = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(16_000));
+        assert!(read_head(io::Cursor::new(ok)).unwrap().is_ok());
+    }
 
     #[test]
     fn decodes_percent_escapes() {
