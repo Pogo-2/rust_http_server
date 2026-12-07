@@ -75,6 +75,8 @@ struct RequestHead {
     target: String,
     /// The `Range` header, used for streaming media.
     range: Option<String>,
+    /// The `If-None-Match` header: ETags the browser already has cached.
+    if_none_match: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,6 +95,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         return Ok(Err(HeadError::Empty));
     }
     let mut range = None;
+    let mut if_none_match = None;
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -103,10 +106,13 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
             ended = true;
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("range")
-        {
-            range = Some(value.trim().to_string());
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(value.trim().to_string());
+            }
         }
     }
     // Ran out of budget before the blank line that ends the headers.
@@ -119,6 +125,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         method: parts.next().unwrap_or("-").to_string(),
         target: parts.next().unwrap_or("-").to_string(),
         range,
+        if_none_match,
     }))
 }
 
@@ -185,9 +192,15 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
             method,
             target,
             range,
+            if_none_match,
         })) => {
             let response = match method.as_str() {
-                "GET" | "HEAD" => serve_static(static_dir, &target, range.as_deref()),
+                "GET" | "HEAD" => serve_static(
+                    static_dir,
+                    &target,
+                    range.as_deref(),
+                    if_none_match.as_deref(),
+                ),
                 _ => Response::text(
                     405,
                     "Method Not Allowed",
@@ -315,7 +328,12 @@ fn cache_control(path: &Path) -> &'static str {
 }
 
 /// Map a request path like `/js/main.js?v=2` to a file under `static_dir`.
-fn serve_static(static_dir: &Path, target: &str, range: Option<&str>) -> Response {
+fn serve_static(
+    static_dir: &Path,
+    target: &str,
+    range: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Response {
     let not_found = || Response::text(404, "Not Found", "not found\n");
 
     let path = target.split(['?', '#']).next().unwrap_or("/");
@@ -346,15 +364,29 @@ fn serve_static(static_dir: &Path, target: &str, range: Option<&str>) -> Respons
     let Ok(handle) = File::open(&file) else {
         return not_found();
     };
-    let size = match handle.metadata() {
-        Ok(m) if m.is_file() => m.len(),
+    let (size, modified) = match handle.metadata() {
+        Ok(m) if m.is_file() => (m.len(), m.modified().ok()),
         _ => return not_found(),
     };
 
+    let etag = etag_for(size, modified);
     let mut headers = vec![
         "Accept-Ranges: bytes".to_string(),
         cache_control(&file).to_string(),
+        format!("ETag: {etag}"),
     ];
+
+    // The browser already has this exact version: answer "not modified" with
+    // no body, instead of sending the file again.
+    if if_none_match.is_some_and(|h| etag_matches(h, &etag)) {
+        return Response {
+            status: 304,
+            reason: "Not Modified",
+            content_type: content_type(&file),
+            body: Body::Bytes(Vec::new()),
+            headers,
+        };
+    }
     match range.and_then(|r| parse_range(r, size)) {
         Some(Ok((start, end))) => {
             headers.push(format!("Content-Range: bytes {start}-{end}/{size}"));
@@ -387,6 +419,24 @@ fn serve_static(static_dir: &Path, target: &str, range: Option<&str>) -> Respons
             headers,
         },
     }
+}
+
+/// A strong ETag from the file's size and modification time. Any deploy that
+/// changes a file (or just rewrites it) changes its ETag.
+fn etag_for(size: u64, modified: Option<std::time::SystemTime>) -> String {
+    let nanos = modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("\"{size:x}-{nanos:x}\"")
+}
+
+/// Whether an `If-None-Match` header matches `etag`: `*`, or any listed tag,
+/// compared weakly (a `W/` prefix is ignored), as RFC 9110 requires.
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
 
 fn content_type(path: &Path) -> &'static str {
@@ -452,6 +502,7 @@ mod tests {
                 method: "GET".into(),
                 target: "/a.mp3".into(),
                 range: Some("bytes=0-9".into()),
+                if_none_match: None,
             }
         );
         assert_eq!(
@@ -492,7 +543,7 @@ mod tests {
             "/..%2fCargo.toml",
             "/C:/Windows",
         ] {
-            assert_eq!(serve_static(dir, t, None).status, 404, "{t}");
+            assert_eq!(serve_static(dir, t, None, None).status, 404, "{t}");
         }
     }
 
@@ -550,16 +601,60 @@ mod tests {
     }
 
     #[test]
+    fn answers_not_modified_for_a_cached_etag() {
+        let dir = std::env::temp_dir().join(format!("rhs-etag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js"), b"let x = 1;").unwrap();
+
+        let first = serve_static(&dir, "/a.js", None, None);
+        assert_eq!(first.status, 200);
+        let etag = first
+            .headers
+            .iter()
+            .find_map(|h| h.strip_prefix("ETag: "))
+            .expect("an ETag header")
+            .to_string();
+
+        // Same version cached: 304 with no body, and the ETag again.
+        let again = serve_static(&dir, "/a.js", None, Some(&etag));
+        assert_eq!((again.status, again.body.len()), (304, 0));
+        assert!(again.headers.iter().any(|h| *h == format!("ETag: {etag}")));
+        // Listed among others, weak, or *: still a match.
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some(&format!("\"x\", W/{etag}"))).status,
+            304
+        );
+        assert_eq!(serve_static(&dir, "/a.js", None, Some("*")).status, 304);
+        // A different version: the whole file.
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some("\"old\"")).status,
+            200
+        );
+
+        // Changing the file changes the ETag.
+        std::fs::write(dir.join("a.js"), b"let x = 22;").unwrap();
+        assert_eq!(serve_static(&dir, "/a.js", None, Some(&etag)).status, 200);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_if_none_match() {
+        let req = "GET / HTTP/1.1\r\nIf-None-Match: \"abc\"\r\n\r\n";
+        let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
+        assert_eq!(head.if_none_match.as_deref(), Some("\"abc\""));
+    }
+
+    #[test]
     fn serves_partial_content() {
         let dir = std::env::temp_dir().join(format!("rhs-range-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.webm"), b"0123456789").unwrap();
 
-        let full = serve_static(&dir, "/a.webm", None);
+        let full = serve_static(&dir, "/a.webm", None, None);
         assert_eq!((full.status, full.body.len()), (200, 10));
         assert_eq!(full.content_type, "audio/webm");
 
-        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"));
+        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None);
         assert_eq!((part.status, part.body.len()), (206, 4));
         assert!(
             part.headers
@@ -575,7 +670,10 @@ mod tests {
             panic!("expected a file body");
         }
 
-        assert_eq!(serve_static(&dir, "/a.webm", Some("bytes=50-")).status, 416);
+        assert_eq!(
+            serve_static(&dir, "/a.webm", Some("bytes=50-"), None).status,
+            416
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
