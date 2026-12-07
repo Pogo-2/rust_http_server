@@ -283,6 +283,10 @@ fn content_type(path: &Path) -> &'static str {
         Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("pdf") => "application/pdf",
+        Some("webmanifest") => "application/manifest+json",
+        Some("woff2") => "font/woff2",
         // Browsers require this exact type for WebAssembly.instantiateStreaming.
         Some("wasm") => "application/wasm",
         Some("svg") => "image/svg+xml",
@@ -343,6 +347,20 @@ mod tests {
     #[test]
     fn wasm_mime_type() {
         assert_eq!(content_type(Path::new("x.wasm")), "application/wasm");
+    }
+
+    #[test]
+    fn document_mime_types() {
+        assert_eq!(content_type(Path::new("sitemap.xml")), "application/xml");
+        assert_eq!(
+            content_type(Path::new("resume/Resume.PDF")),
+            "application/pdf"
+        );
+        assert_eq!(
+            content_type(Path::new("site.webmanifest")),
+            "application/manifest+json"
+        );
+        assert_eq!(content_type(Path::new("font.woff2")), "font/woff2");
     }
 
     #[test]
