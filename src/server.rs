@@ -548,7 +548,13 @@ fn gzip_sibling(path: &Path) -> Option<PathBuf> {
     let mut name = path.file_name()?.to_os_string();
     name.push(".gz");
     let gz = path.with_file_name(name);
-    gz.is_file().then_some(gz)
+    // Only a copy at least as new as the original: a stale `.gz` left over
+    // after the file was edited would otherwise serve the old content.
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (modified(&gz), modified(path)) {
+        (Some(gz_time), Some(orig_time)) if gz.is_file() && gz_time >= orig_time => Some(gz),
+        _ => None,
+    }
 }
 
 /// Whether an `Accept-Encoding` header value allows `coding` (or `*`),
@@ -829,6 +835,20 @@ mod tests {
         // No .gz beside the file: the original, with no Vary.
         let b = serve_static(&dir, "/b.js", None, None, true);
         assert!(!has(&b, "Content-Encoding: gzip") && !has(&b, "Vary: Accept-Encoding"));
+
+        // A .gz older than the original (left over after an edit) is ignored.
+        std::fs::write(dir.join("c.js"), b"edited").unwrap();
+        std::fs::write(dir.join("c.js.gz"), b"OLD").unwrap();
+        let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(dir.join("c.js.gz"))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let c = serve_static(&dir, "/c.js", None, None, true);
+        assert_eq!(c.body.len(), 6);
+        assert!(!has(&c, "Content-Encoding: gzip"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
