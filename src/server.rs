@@ -82,8 +82,9 @@ struct RequestHead {
     /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
     user_agent: Option<String>,
     referer: Option<String>,
-    /// `X-Forwarded-For`, added by the load balancer in front of the server.
-    forwarded_for: Option<String>,
+    /// The last `X-Forwarded-For` entry: the one the load balancer in front
+    /// of the server added. Earlier entries come from the client.
+    forwarded_client: Option<String>,
 }
 
 /// Longest header value copied into the request log.
@@ -99,14 +100,18 @@ fn for_log(value: &str) -> String {
     value[..end].to_string()
 }
 
-/// The visitor's address for the log: the last `X-Forwarded-For` entry (the
-/// one the load balancer added; earlier entries come from the client and can
-/// be made up), or the TCP peer when there's no proxy in front.
-fn client_addr(forwarded_for: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
-    forwarded_for
-        .and_then(|f| f.rsplit(',').next())
-        .map(str::trim)
-        .filter(|ip| !ip.is_empty())
+/// The last entry of an `X-Forwarded-For` value: the one the load balancer
+/// added. Earlier entries come from the client and can be made up. Taken
+/// before any truncation, so a long header can't push the real entry out.
+fn last_forwarded(value: &str) -> Option<String> {
+    let last = value.rsplit(',').next()?.trim();
+    (!last.is_empty()).then(|| for_log(last))
+}
+
+/// The visitor's address for the log: the load balancer's `X-Forwarded-For`
+/// entry, or the TCP peer when there's no proxy in front.
+fn client_addr(forwarded_client: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
+    forwarded_client
         .map(str::to_string)
         .or_else(|| peer.map(|p| p.ip().to_string()))
         .unwrap_or_else(|| "-".to_string())
@@ -132,7 +137,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     let mut accepts_gzip = false;
     let mut user_agent = None;
     let mut referer = None;
-    let mut forwarded_for = None;
+    let mut forwarded_client = None;
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -156,7 +161,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
             } else if name.eq_ignore_ascii_case("referer") {
                 referer = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("x-forwarded-for") {
-                forwarded_for = Some(for_log(value));
+                forwarded_client = last_forwarded(value);
             }
         }
     }
@@ -174,7 +179,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         accepts_gzip,
         user_agent,
         referer,
-        forwarded_for,
+        forwarded_client,
     }))
 }
 
@@ -261,7 +266,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_for: None,
+                forwarded_client: None,
             },
             Response::text(
                 431,
@@ -290,7 +295,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
         .headers
         .iter()
         .any(|h| h == "Content-Encoding: gzip");
-    let client = client_addr(head.forwarded_for.as_deref(), peer);
+    let client = client_addr(head.forwarded_client.as_deref(), peer);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     macro_rules! log_request {
         ($level:ident) => {
@@ -646,7 +651,7 @@ mod tests {
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_for: None,
+                forwarded_client: None,
             }
         );
         assert_eq!(
@@ -871,7 +876,15 @@ mod tests {
         let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
         assert_eq!(head.user_agent.as_deref(), Some("Mozilla/5.0"));
         assert_eq!(head.referer.as_deref(), Some("https://www.linkedin.com/"));
-        assert_eq!(head.forwarded_for.as_deref(), Some("1.2.3.4, 10.0.0.9"));
+        assert_eq!(head.forwarded_client.as_deref(), Some("10.0.0.9"));
+
+        // A long, made-up header can't push the load balancer's entry out.
+        let spoof = format!(
+            "GET / HTTP/1.1\r\nX-Forwarded-For: {}, 203.0.113.7\r\n\r\n",
+            "6.6.6.6, ".repeat(100)
+        );
+        let head = read_head(io::Cursor::new(spoof)).unwrap().unwrap();
+        assert_eq!(head.forwarded_client.as_deref(), Some("203.0.113.7"));
 
         // Long values are cut, on a character boundary.
         let long = format!("GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n", "é".repeat(400));
@@ -882,15 +895,21 @@ mod tests {
 
     #[test]
     fn client_is_the_last_forwarded_address() {
-        let peer = Some("10.0.0.1:5000".parse().unwrap());
         // The client can put anything first; the proxy's entry is the last.
         assert_eq!(
-            client_addr(Some("6.6.6.6, 203.0.113.7"), peer),
-            "203.0.113.7"
+            last_forwarded("6.6.6.6, 203.0.113.7").as_deref(),
+            Some("203.0.113.7")
         );
+        assert_eq!(
+            last_forwarded("203.0.113.7").as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(last_forwarded(" "), None);
+        assert_eq!(last_forwarded("1.2.3.4, "), None);
+
+        let peer = Some("10.0.0.1:5000".parse().unwrap());
         assert_eq!(client_addr(Some("203.0.113.7"), peer), "203.0.113.7");
         assert_eq!(client_addr(None, peer), "10.0.0.1");
-        assert_eq!(client_addr(Some(" "), peer), "10.0.0.1");
         assert_eq!(client_addr(None, None), "-");
     }
 
