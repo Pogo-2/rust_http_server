@@ -180,8 +180,24 @@ print to the terminal (stdout). When `POSTHOG_PROJECT_TOKEN` is set, the same
 logs are also sent to [PostHog Logs](https://posthog.com/docs/logs) using
 OpenTelemetry (OTLP over HTTP). The setup lives in `src/telemetry.rs`.
 
-Each request produces a log with structured fields (`method`, `path`, `peer`,
-`status`, `bytes`, `range`), which you can filter on in PostHog.
+Each request produces one log, written once the response has been sent, with
+structured fields you can filter on in PostHog:
+
+| Field | Meaning |
+|-------|---------|
+| `method`, `path`, `status`, `bytes` | The request and the response size |
+| `ms` | Time from accepting the connection to the last byte sent |
+| `gzip` | Whether a precompressed `.gz` file was sent |
+| `range` | The `Range` header, for media streaming |
+| `client` | The visitor's address: the last `X-Forwarded-For` entry (added by the load balancer), or the TCP peer if there's no proxy |
+| `user_agent`, `referer` | Those request headers, cut to 256 bytes |
+| `sent` | `false` if the client disconnected before getting the whole response |
+
+Responses with status 500 and above are logged at `error` level, the rest at `info`.
+
+If you put a second proxy in front (for example the Cloudflare proxy), the last
+`X-Forwarded-For` entry becomes that proxy's address, so `client` shows the
+proxy rather than the visitor.
 
 ### Setup
 

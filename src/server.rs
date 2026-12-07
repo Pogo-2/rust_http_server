@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
 
@@ -79,6 +79,37 @@ struct RequestHead {
     if_none_match: Option<String>,
     /// Whether `Accept-Encoding` allows gzip.
     accepts_gzip: bool,
+    /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
+    user_agent: Option<String>,
+    referer: Option<String>,
+    /// `X-Forwarded-For`, added by the load balancer in front of the server.
+    forwarded_for: Option<String>,
+}
+
+/// Longest header value copied into the request log.
+const MAX_LOGGED_HEADER: usize = 256;
+
+/// `value`, trimmed and cut to at most `MAX_LOGGED_HEADER` bytes.
+fn for_log(value: &str) -> String {
+    let value = value.trim();
+    let mut end = value.len().min(MAX_LOGGED_HEADER);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+/// The visitor's address for the log: the last `X-Forwarded-For` entry (the
+/// one the load balancer added; earlier entries come from the client and can
+/// be made up), or the TCP peer when there's no proxy in front.
+fn client_addr(forwarded_for: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
+    forwarded_for
+        .and_then(|f| f.rsplit(',').next())
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_string)
+        .or_else(|| peer.map(|p| p.ip().to_string()))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +130,9 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     let mut range = None;
     let mut if_none_match = None;
     let mut accepts_gzip = false;
+    let mut user_agent = None;
+    let mut referer = None;
+    let mut forwarded_for = None;
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -117,6 +151,12 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 if_none_match = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("accept-encoding") {
                 accepts_gzip = accepts_encoding(value, "gzip");
+            } else if name.eq_ignore_ascii_case("user-agent") {
+                user_agent = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("referer") {
+                referer = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+                forwarded_for = Some(for_log(value));
             }
         }
     }
@@ -132,6 +172,9 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         range,
         if_none_match,
         accepts_gzip,
+        user_agent,
+        referer,
+        forwarded_for,
     }))
 }
 
@@ -192,42 +235,38 @@ const SECURITY_HEADERS: &[&str] = &[
 ];
 
 fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
+    let started = Instant::now();
     let peer = stream.peer_addr().ok();
-    let (method, target, range, mut response) = match read_head(BufReader::new(&stream)) {
-        Ok(Ok(RequestHead {
-            method,
-            target,
-            range,
-            if_none_match,
-            accepts_gzip,
-        })) => {
-            let response = match method.as_str() {
+    let (head, mut response) = match read_head(BufReader::new(&stream)) {
+        Ok(Ok(head)) => {
+            let response = match head.method.as_str() {
                 "GET" | "HEAD" => serve_static(
                     static_dir,
-                    &target,
-                    range.as_deref(),
-                    if_none_match.as_deref(),
-                    accepts_gzip,
+                    &head.target,
+                    head.range.as_deref(),
+                    head.if_none_match.as_deref(),
+                    head.accepts_gzip,
                 ),
-                _ => Response::text(
-                    405,
-                    "Method Not Allowed",
-                    "method not allowed
-",
-                ),
+                _ => Response::text(405, "Method Not Allowed", "method not allowed\n"),
             };
-            (method, target, range, response)
+            (head, response)
         }
         Ok(Err(HeadError::Empty)) => return Ok(()),
         Ok(Err(HeadError::TooLarge)) => (
-            "-".to_string(),
-            "-".to_string(),
-            None,
+            RequestHead {
+                method: "-".to_string(),
+                target: "-".to_string(),
+                range: None,
+                if_none_match: None,
+                accepts_gzip: false,
+                user_agent: None,
+                referer: None,
+                forwarded_for: None,
+            },
             Response::text(
                 431,
                 "Request Header Fields Too Large",
-                "request header fields too large
-",
+                "request header fields too large\n",
             ),
         ),
         // Timed out while sending the request: nothing worth answering.
@@ -242,16 +281,45 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
         Err(e) => return Err(e),
     };
 
-    info!(
-        method = %method,
-        path = %target,
-        peer = ?peer,
-        status = response.status,
-        bytes = response.body.len(),
-        range = range.as_deref().unwrap_or(""),
-        "request"
-    );
+    let send_head_only = head.method == "HEAD";
+    let result = send(&mut stream, &mut response, send_head_only);
 
+    // One line per request, after the response is sent, so `ms` covers the
+    // whole exchange and `sent` says whether the client got all of it.
+    let gzip = response
+        .headers
+        .iter()
+        .any(|h| h == "Content-Encoding: gzip");
+    let client = client_addr(head.forwarded_for.as_deref(), peer);
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    macro_rules! log_request {
+        ($level:ident) => {
+            $level!(
+                method = %head.method,
+                path = %head.target,
+                status = response.status,
+                bytes = response.body.len(),
+                ms = (ms * 10.0).round() / 10.0,
+                gzip,
+                range = head.range.as_deref().unwrap_or(""),
+                client = %client,
+                user_agent = head.user_agent.as_deref().unwrap_or(""),
+                referer = head.referer.as_deref().unwrap_or(""),
+                sent = result.is_ok(),
+                "request"
+            )
+        };
+    }
+    if response.status >= 500 {
+        log_request!(error);
+    } else {
+        log_request!(info);
+    }
+    result
+}
+
+/// Write the status line, headers and (unless `head_only`) the body.
+fn send(stream: &mut TcpStream, response: &mut Response, head_only: bool) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -273,12 +341,12 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
     head.push_str("\r\n");
 
     stream.write_all(head.as_bytes())?;
-    if method != "HEAD" {
+    if !head_only {
         match &mut response.body {
             Body::Bytes(b) => stream.write_all(b)?,
             Body::File { file, start, len } => {
                 file.seek(SeekFrom::Start(*start))?;
-                io::copy(&mut file.take(*len), &mut stream)?;
+                io::copy(&mut file.take(*len), stream)?;
             }
         }
     }
@@ -576,6 +644,9 @@ mod tests {
                 range: Some("bytes=0-9".into()),
                 if_none_match: None,
                 accepts_gzip: false,
+                user_agent: None,
+                referer: None,
+                forwarded_for: None,
             }
         );
         assert_eq!(
@@ -792,6 +863,35 @@ mod tests {
         assert!(!accepts_encoding("gzip;q=0", "gzip"));
         assert!(!accepts_encoding("br, deflate", "gzip"));
         assert!(!accepts_encoding("", "gzip"));
+    }
+
+    #[test]
+    fn reads_logging_headers() {
+        let req = "GET / HTTP/1.1\r\nUser-Agent:  Mozilla/5.0 \r\nReferer: https://www.linkedin.com/\r\nX-Forwarded-For: 1.2.3.4, 10.0.0.9\r\n\r\n";
+        let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
+        assert_eq!(head.user_agent.as_deref(), Some("Mozilla/5.0"));
+        assert_eq!(head.referer.as_deref(), Some("https://www.linkedin.com/"));
+        assert_eq!(head.forwarded_for.as_deref(), Some("1.2.3.4, 10.0.0.9"));
+
+        // Long values are cut, on a character boundary.
+        let long = format!("GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n", "é".repeat(400));
+        let head = read_head(io::Cursor::new(long)).unwrap().unwrap();
+        let ua = head.user_agent.unwrap();
+        assert!(ua.len() <= MAX_LOGGED_HEADER && ua.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn client_is_the_last_forwarded_address() {
+        let peer = Some("10.0.0.1:5000".parse().unwrap());
+        // The client can put anything first; the proxy's entry is the last.
+        assert_eq!(
+            client_addr(Some("6.6.6.6, 203.0.113.7"), peer),
+            "203.0.113.7"
+        );
+        assert_eq!(client_addr(Some("203.0.113.7"), peer), "203.0.113.7");
+        assert_eq!(client_addr(None, peer), "10.0.0.1");
+        assert_eq!(client_addr(Some(" "), peer), "10.0.0.1");
+        assert_eq!(client_addr(None, None), "-");
     }
 
     #[test]
