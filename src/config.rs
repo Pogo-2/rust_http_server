@@ -14,6 +14,10 @@ pub struct Config {
     pub posthog_logs_endpoint: String,
     /// `service.name` attached to every exported log.
     pub service_name: String,
+    /// How many proxies in front of the server append to `X-Forwarded-For`
+    /// (1 = a load balancer; 2 = a CDN in front of that). Used to log the
+    /// visitor's address rather than a proxy's.
+    pub trusted_proxy_hops: usize,
 }
 
 impl Config {
@@ -24,6 +28,7 @@ impl Config {
     /// - `POSTHOG_PROJECT_TOKEN` (default: unset, PostHog export disabled)
     /// - `POSTHOG_LOGS_ENDPOINT` (default `https://us.i.posthog.com/i/v1/logs`)
     /// - `OTEL_SERVICE_NAME`     (default `rust_http_server`)
+    /// - `TRUSTED_PROXY_HOPS`    (default `1`, at most `server::MAX_PROXY_HOPS`)
     pub fn from_env() -> Self {
         Self {
             addr: env::var("HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
@@ -37,6 +42,11 @@ impl Config {
                 .unwrap_or_else(|_| "https://us.i.posthog.com/i/v1/logs".to_string()),
             service_name: env::var("OTEL_SERVICE_NAME")
                 .unwrap_or_else(|_| "rust_http_server".to_string()),
+            trusted_proxy_hops: env::var("TRUSTED_PROXY_HOPS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(1usize)
+                .clamp(1, crate::server::MAX_PROXY_HOPS),
         }
     }
 }
