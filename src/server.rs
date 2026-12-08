@@ -2,8 +2,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// own thread, so a slow client doesn't block everyone else; at most
 /// `MAX_CONNECTIONS` are handled at once.
 pub fn run(config: &Config) -> std::io::Result<()> {
+    let _ = TRUSTED_PROXY_HOPS.set(config.trusted_proxy_hops);
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
 
@@ -82,9 +83,9 @@ struct RequestHead {
     /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
     user_agent: Option<String>,
     referer: Option<String>,
-    /// The last `X-Forwarded-For` entry: the one the load balancer in front
-    /// of the server added. Earlier entries come from the client.
-    forwarded_client: Option<String>,
+    /// The last few `X-Forwarded-For` entries (oldest first): the ones the
+    /// proxies in front of the server added. Earlier entries come from the client.
+    forwarded_tail: Vec<String>,
 }
 
 /// Longest header value copied into the request log.
@@ -100,19 +101,37 @@ fn for_log(value: &str) -> String {
     value[..end].to_string()
 }
 
-/// The last entry of an `X-Forwarded-For` value: the one the load balancer
-/// added. Earlier entries come from the client and can be made up. Taken
-/// before any truncation, so a long header can't push the real entry out.
-fn last_forwarded(value: &str) -> Option<String> {
-    let last = value.rsplit(',').next()?.trim();
-    (!last.is_empty()).then(|| for_log(last))
+/// The most proxies `TRUSTED_PROXY_HOPS` can name (and so the most
+/// `X-Forwarded-For` entries kept).
+pub const MAX_PROXY_HOPS: usize = 4;
+
+/// How many proxies in front of the server append to `X-Forwarded-For`:
+/// 1 for the Lightsail load balancer alone, 2 with Cloudflare's proxy in front
+/// of it too. Set once at startup from the config.
+static TRUSTED_PROXY_HOPS: OnceLock<usize> = OnceLock::new();
+
+/// The last `MAX_PROXY_HOPS` entries of an `X-Forwarded-For` value, oldest
+/// first. Taken before any truncation, so a long made-up header can't push
+/// the proxies' entries out.
+fn forwarded_tail(value: &str) -> Vec<String> {
+    let mut tail: Vec<String> = value
+        .rsplit(',')
+        .map(str::trim)
+        .take(MAX_PROXY_HOPS)
+        .take_while(|e| !e.is_empty())
+        .map(for_log)
+        .collect();
+    tail.reverse();
+    tail
 }
 
-/// The visitor's address for the log: the load balancer's `X-Forwarded-For`
-/// entry, or the TCP peer when there's no proxy in front.
-fn client_addr(forwarded_client: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
-    forwarded_client
-        .map(str::to_string)
+/// The visitor's address for the log. Each trusted proxy appends the address
+/// it got the request from, so with `hops` proxies the visitor is `hops`
+/// entries from the end. With fewer entries (a request that skipped a proxy),
+/// the oldest one any proxy added. With none, the TCP peer.
+fn client_addr(tail: &[String], hops: usize, peer: Option<std::net::SocketAddr>) -> String {
+    tail.get(tail.len().saturating_sub(hops.max(1)))
+        .cloned()
         .or_else(|| peer.map(|p| p.ip().to_string()))
         .unwrap_or_else(|| "-".to_string())
 }
@@ -137,7 +156,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     let mut accepts_gzip = false;
     let mut user_agent = None;
     let mut referer = None;
-    let mut forwarded_client = None;
+    let mut forwarded_tail_entries = Vec::new();
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -161,7 +180,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
             } else if name.eq_ignore_ascii_case("referer") {
                 referer = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("x-forwarded-for") {
-                forwarded_client = last_forwarded(value);
+                forwarded_tail_entries = forwarded_tail(value);
             }
         }
     }
@@ -179,7 +198,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         accepts_gzip,
         user_agent,
         referer,
-        forwarded_client,
+        forwarded_tail: forwarded_tail_entries,
     }))
 }
 
@@ -266,7 +285,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_client: None,
+                forwarded_tail: Vec::new(),
             },
             Response::text(
                 431,
@@ -295,7 +314,8 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
         .headers
         .iter()
         .any(|h| h == "Content-Encoding: gzip");
-    let client = client_addr(head.forwarded_client.as_deref(), peer);
+    let hops = TRUSTED_PROXY_HOPS.get().copied().unwrap_or(1);
+    let client = client_addr(&head.forwarded_tail, hops, peer);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     macro_rules! log_request {
         ($level:ident) => {
@@ -657,7 +677,7 @@ mod tests {
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_client: None,
+                forwarded_tail: Vec::new(),
             }
         );
         assert_eq!(
@@ -896,15 +916,19 @@ mod tests {
         let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
         assert_eq!(head.user_agent.as_deref(), Some("Mozilla/5.0"));
         assert_eq!(head.referer.as_deref(), Some("https://www.linkedin.com/"));
-        assert_eq!(head.forwarded_client.as_deref(), Some("10.0.0.9"));
+        assert_eq!(head.forwarded_tail, ["1.2.3.4", "10.0.0.9"]);
 
         // A long, made-up header can't push the load balancer's entry out.
         let spoof = format!(
-            "GET / HTTP/1.1\r\nX-Forwarded-For: {}, 203.0.113.7\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-Forwarded-For: {}203.0.113.7\r\n\r\n",
             "6.6.6.6, ".repeat(100)
         );
         let head = read_head(io::Cursor::new(spoof)).unwrap().unwrap();
-        assert_eq!(head.forwarded_client.as_deref(), Some("203.0.113.7"));
+        assert_eq!(
+            head.forwarded_tail.last().map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(head.forwarded_tail.len(), MAX_PROXY_HOPS);
 
         // Long values are cut, on a character boundary.
         let long = format!("GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n", "é".repeat(400));
@@ -914,23 +938,26 @@ mod tests {
     }
 
     #[test]
-    fn client_is_the_last_forwarded_address() {
-        // The client can put anything first; the proxy's entry is the last.
-        assert_eq!(
-            last_forwarded("6.6.6.6, 203.0.113.7").as_deref(),
-            Some("203.0.113.7")
-        );
-        assert_eq!(
-            last_forwarded("203.0.113.7").as_deref(),
-            Some("203.0.113.7")
-        );
-        assert_eq!(last_forwarded(" "), None);
-        assert_eq!(last_forwarded("1.2.3.4, "), None);
-
+    fn client_is_the_entry_the_proxies_vouch_for() {
+        let tail = |v: &str| forwarded_tail(v);
         let peer = Some("10.0.0.1:5000".parse().unwrap());
-        assert_eq!(client_addr(Some("203.0.113.7"), peer), "203.0.113.7");
-        assert_eq!(client_addr(None, peer), "10.0.0.1");
-        assert_eq!(client_addr(None, None), "-");
+        // One proxy (the load balancer): the client can put anything first;
+        // the load balancer's entry is the last.
+        assert_eq!(
+            client_addr(&tail("6.6.6.6, 203.0.113.7"), 1, peer),
+            "203.0.113.7"
+        );
+        // Two proxies (Cloudflare, then the load balancer): Cloudflare's entry
+        // is the visitor, the last one is Cloudflare's own address.
+        let via_cf = tail("6.6.6.6, 203.0.113.7, 172.70.1.1");
+        assert_eq!(client_addr(&via_cf, 2, peer), "203.0.113.7");
+        // A request that skipped Cloudflare has only the load balancer's entry.
+        assert_eq!(client_addr(&tail("203.0.113.7"), 2, peer), "203.0.113.7");
+        // No header, or an empty one: the TCP peer.
+        assert_eq!(client_addr(&tail(" "), 1, peer), "10.0.0.1");
+        assert_eq!(client_addr(&[], 1, peer), "10.0.0.1");
+        assert_eq!(client_addr(&[], 1, None), "-");
+        assert!(tail("1.2.3.4, ").is_empty());
     }
 
     #[test]
