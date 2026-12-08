@@ -7,7 +7,7 @@ and video, sensible caching, and logs that can be sent to PostHog.
 
 The server knows nothing about any particular site. Sites live in their own
 repos and use this server to host them, for example
-[`personal-site`](../personal-site).
+[`personal-site`](https://github.com/Pogo-2/personal-site), which runs [bengermany.com](https://bengermany.com).
 
 ## Layout
 
