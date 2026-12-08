@@ -30,6 +30,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `MAX_CONNECTIONS` are handled at once.
 pub fn run(config: &Config) -> std::io::Result<()> {
     let _ = TRUSTED_PROXY_HOPS.set(config.trusted_proxy_hops);
+    let _ = CANONICAL_HOST.set(config.canonical_host.clone());
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
 
@@ -83,6 +84,8 @@ struct RequestHead {
     /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
     user_agent: Option<String>,
     referer: Option<String>,
+    /// The `Host` header (truncated like the logged headers).
+    host: Option<String>,
     /// The last few `X-Forwarded-For` entries (oldest first): the ones the
     /// proxies in front of the server added. Earlier entries come from the client.
     forwarded_tail: Vec<String>,
@@ -109,6 +112,24 @@ pub const MAX_PROXY_HOPS: usize = 4;
 /// 1 for the Lightsail load balancer alone, 2 with Cloudflare's proxy in front
 /// of it too. Set once at startup from the config.
 static TRUSTED_PROXY_HOPS: OnceLock<usize> = OnceLock::new();
+
+/// The site's main host name (`CANONICAL_HOST`), if set. Set once at startup.
+static CANONICAL_HOST: OnceLock<Option<String>> = OnceLock::new();
+
+/// Where to send a request for the `www.` version of the canonical host: the
+/// same path on `https://<canonical>`. `None` for every other host (including
+/// health checks, which use an IP address), and for targets that aren't paths.
+fn www_redirect(host: Option<&str>, canonical: Option<&str>, target: &str) -> Option<String> {
+    let canonical = canonical?;
+    let host = host?.trim().trim_end_matches('.');
+    // Drop a port ("www.example.com:443"); host names never contain ':'.
+    let name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let bare = name.strip_prefix("www.")?;
+    if !bare.eq_ignore_ascii_case(canonical) || !target.starts_with('/') {
+        return None;
+    }
+    Some(format!("https://{canonical}{target}"))
+}
 
 /// The last `MAX_PROXY_HOPS` entries of an `X-Forwarded-For` value, oldest
 /// first. Taken before any truncation, so a long made-up header can't push
@@ -156,6 +177,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     let mut accepts_gzip = false;
     let mut user_agent = None;
     let mut referer = None;
+    let mut host = None;
     let mut forwarded_tail_entries = Vec::new();
     let mut ended = false;
     loop {
@@ -179,6 +201,8 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 user_agent = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("referer") {
                 referer = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("x-forwarded-for") {
                 forwarded_tail_entries = forwarded_tail(value);
             }
@@ -198,6 +222,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         accepts_gzip,
         user_agent,
         referer,
+        host,
         forwarded_tail: forwarded_tail_entries,
     }))
 }
@@ -263,7 +288,22 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
     let peer = stream.peer_addr().ok();
     let (head, mut response) = match read_head(BufReader::new(&stream)) {
         Ok(Ok(head)) => {
+            let canonical = CANONICAL_HOST.get().and_then(|c| c.as_deref());
+            let redirect = www_redirect(head.host.as_deref(), canonical, &head.target);
             let response = match head.method.as_str() {
+                "GET" | "HEAD" if redirect.is_some() => {
+                    let mut r = Response::text(
+                        301,
+                        "Moved Permanently",
+                        "moved permanently
+",
+                    );
+                    r.headers
+                        .push(format!("Location: {}", redirect.unwrap_or_default()));
+                    r.headers
+                        .push("Cache-Control: public, max-age=86400".to_string());
+                    r
+                }
                 "GET" | "HEAD" => serve_static(
                     static_dir,
                     &head.target,
@@ -285,6 +325,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
+                host: None,
                 forwarded_tail: Vec::new(),
             },
             Response::text(
@@ -677,6 +718,7 @@ mod tests {
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
+                host: Some("x".into()),
                 forwarded_tail: Vec::new(),
             }
         );
@@ -935,6 +977,32 @@ mod tests {
         let head = read_head(io::Cursor::new(long)).unwrap().unwrap();
         let ua = head.user_agent.unwrap();
         assert!(ua.len() <= MAX_LOGGED_HEADER && ua.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn redirects_www_to_the_canonical_host() {
+        let c = Some("example.com");
+        let to = |host, target| www_redirect(Some(host), c, target);
+        assert_eq!(
+            to("www.example.com", "/blog/?x=1"),
+            Some("https://example.com/blog/?x=1".into())
+        );
+        assert_eq!(
+            to("WWW.Example.com:443", "/"),
+            Some("https://example.com/".into())
+        );
+        assert_eq!(
+            to("www.example.com.", "/"),
+            Some("https://example.com/".into())
+        );
+        // Everything else is served as usual.
+        assert_eq!(to("example.com", "/"), None);
+        assert_eq!(to("172.26.0.5:8080", "/"), None); // a health check
+        assert_eq!(to("www.other.com", "/"), None);
+        assert_eq!(to("www.example.com.evil.com", "/"), None);
+        assert_eq!(to("www.example.com", "*"), None);
+        assert_eq!(www_redirect(None, c, "/"), None);
+        assert_eq!(www_redirect(Some("www.example.com"), None, "/"), None);
     }
 
     #[test]
