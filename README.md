@@ -131,6 +131,7 @@ config file. Every setting has a default, so `cargo run` works with no setup.
 | `OTEL_SERVICE_NAME` | `rust_http_server` | The `service.name` attached to every log in PostHog. |
 | `RUST_LOG`   | `info`           | Log level: `error`, `warn`, `info`, `debug` or `trace`.             |
 | `TRUSTED_PROXY_HOPS` | `1` | How many proxies in front of the server append to `X-Forwarded-For`: `1` for a load balancer, `2` with a CDN (e.g. Cloudflare's proxy) in front of that. Decides which entry is logged as `client`. |
+| `CANONICAL_HOST` | unset | The site's main host name, e.g. `example.com`. Requests for `www.example.com` get a `301` to the same path on `https://example.com`, so each page has one address (better for search engines and analytics). Other hosts, including the IP address health checks use, are served as usual. |
 
 ### How it works
 

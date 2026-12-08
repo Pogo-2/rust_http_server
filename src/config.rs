@@ -18,6 +18,10 @@ pub struct Config {
     /// (1 = a load balancer; 2 = a CDN in front of that). Used to log the
     /// visitor's address rather than a proxy's.
     pub trusted_proxy_hops: usize,
+    /// The site's main host name, e.g. `example.com`. When set, requests for
+    /// `www.` plus this name are redirected (301) to it, so every page has one
+    /// address. `None` turns the redirect off.
+    pub canonical_host: Option<String>,
 }
 
 impl Config {
@@ -29,6 +33,7 @@ impl Config {
     /// - `POSTHOG_LOGS_ENDPOINT` (default `https://us.i.posthog.com/i/v1/logs`)
     /// - `OTEL_SERVICE_NAME`     (default `rust_http_server`)
     /// - `TRUSTED_PROXY_HOPS`    (default `1`, at most `server::MAX_PROXY_HOPS`)
+    /// - `CANONICAL_HOST`        (default: unset, no `www.` redirect)
     pub fn from_env() -> Self {
         Self {
             addr: env::var("HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
@@ -47,6 +52,10 @@ impl Config {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(1usize)
                 .clamp(1, crate::server::MAX_PROXY_HOPS),
+            canonical_host: env::var("CANONICAL_HOST")
+                .ok()
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
         }
     }
 }
