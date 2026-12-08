@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
 
@@ -77,6 +77,44 @@ struct RequestHead {
     range: Option<String>,
     /// The `If-None-Match` header: ETags the browser already has cached.
     if_none_match: Option<String>,
+    /// Whether `Accept-Encoding` allows gzip.
+    accepts_gzip: bool,
+    /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
+    user_agent: Option<String>,
+    referer: Option<String>,
+    /// The last `X-Forwarded-For` entry: the one the load balancer in front
+    /// of the server added. Earlier entries come from the client.
+    forwarded_client: Option<String>,
+}
+
+/// Longest header value copied into the request log.
+const MAX_LOGGED_HEADER: usize = 256;
+
+/// `value`, trimmed and cut to at most `MAX_LOGGED_HEADER` bytes.
+fn for_log(value: &str) -> String {
+    let value = value.trim();
+    let mut end = value.len().min(MAX_LOGGED_HEADER);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+/// The last entry of an `X-Forwarded-For` value: the one the load balancer
+/// added. Earlier entries come from the client and can be made up. Taken
+/// before any truncation, so a long header can't push the real entry out.
+fn last_forwarded(value: &str) -> Option<String> {
+    let last = value.rsplit(',').next()?.trim();
+    (!last.is_empty()).then(|| for_log(last))
+}
+
+/// The visitor's address for the log: the load balancer's `X-Forwarded-For`
+/// entry, or the TCP peer when there's no proxy in front.
+fn client_addr(forwarded_client: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
+    forwarded_client
+        .map(str::to_string)
+        .or_else(|| peer.map(|p| p.ip().to_string()))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -96,6 +134,10 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     }
     let mut range = None;
     let mut if_none_match = None;
+    let mut accepts_gzip = false;
+    let mut user_agent = None;
+    let mut referer = None;
+    let mut forwarded_client = None;
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -112,6 +154,14 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 range = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("if-none-match") {
                 if_none_match = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("accept-encoding") {
+                accepts_gzip = accepts_encoding(value, "gzip");
+            } else if name.eq_ignore_ascii_case("user-agent") {
+                user_agent = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("referer") {
+                referer = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+                forwarded_client = last_forwarded(value);
             }
         }
     }
@@ -126,6 +176,10 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         target: parts.next().unwrap_or("-").to_string(),
         range,
         if_none_match,
+        accepts_gzip,
+        user_agent,
+        referer,
+        forwarded_client,
     }))
 }
 
@@ -186,40 +240,38 @@ const SECURITY_HEADERS: &[&str] = &[
 ];
 
 fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()> {
+    let started = Instant::now();
     let peer = stream.peer_addr().ok();
-    let (method, target, range, mut response) = match read_head(BufReader::new(&stream)) {
-        Ok(Ok(RequestHead {
-            method,
-            target,
-            range,
-            if_none_match,
-        })) => {
-            let response = match method.as_str() {
+    let (head, mut response) = match read_head(BufReader::new(&stream)) {
+        Ok(Ok(head)) => {
+            let response = match head.method.as_str() {
                 "GET" | "HEAD" => serve_static(
                     static_dir,
-                    &target,
-                    range.as_deref(),
-                    if_none_match.as_deref(),
+                    &head.target,
+                    head.range.as_deref(),
+                    head.if_none_match.as_deref(),
+                    head.accepts_gzip,
                 ),
-                _ => Response::text(
-                    405,
-                    "Method Not Allowed",
-                    "method not allowed
-",
-                ),
+                _ => Response::text(405, "Method Not Allowed", "method not allowed\n"),
             };
-            (method, target, range, response)
+            (head, response)
         }
         Ok(Err(HeadError::Empty)) => return Ok(()),
         Ok(Err(HeadError::TooLarge)) => (
-            "-".to_string(),
-            "-".to_string(),
-            None,
+            RequestHead {
+                method: "-".to_string(),
+                target: "-".to_string(),
+                range: None,
+                if_none_match: None,
+                accepts_gzip: false,
+                user_agent: None,
+                referer: None,
+                forwarded_client: None,
+            },
             Response::text(
                 431,
                 "Request Header Fields Too Large",
-                "request header fields too large
-",
+                "request header fields too large\n",
             ),
         ),
         // Timed out while sending the request: nothing worth answering.
@@ -234,16 +286,45 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
         Err(e) => return Err(e),
     };
 
-    info!(
-        method = %method,
-        path = %target,
-        peer = ?peer,
-        status = response.status,
-        bytes = response.body.len(),
-        range = range.as_deref().unwrap_or(""),
-        "request"
-    );
+    let send_head_only = head.method == "HEAD";
+    let result = send(&mut stream, &mut response, send_head_only);
 
+    // One line per request, after the response is sent, so `ms` covers the
+    // whole exchange and `sent` says whether the client got all of it.
+    let gzip = response
+        .headers
+        .iter()
+        .any(|h| h == "Content-Encoding: gzip");
+    let client = client_addr(head.forwarded_client.as_deref(), peer);
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    macro_rules! log_request {
+        ($level:ident) => {
+            $level!(
+                method = %head.method,
+                path = %head.target,
+                status = response.status,
+                bytes = response.body.len(),
+                ms = (ms * 10.0).round() / 10.0,
+                gzip,
+                range = head.range.as_deref().unwrap_or(""),
+                client = %client,
+                user_agent = head.user_agent.as_deref().unwrap_or(""),
+                referer = head.referer.as_deref().unwrap_or(""),
+                sent = result.is_ok(),
+                "request"
+            )
+        };
+    }
+    if response.status >= 500 {
+        log_request!(error);
+    } else {
+        log_request!(info);
+    }
+    result
+}
+
+/// Write the status line, headers and (unless `head_only`) the body.
+fn send(stream: &mut TcpStream, response: &mut Response, head_only: bool) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -265,12 +346,12 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
     head.push_str("\r\n");
 
     stream.write_all(head.as_bytes())?;
-    if method != "HEAD" {
+    if !head_only {
         match &mut response.body {
             Body::Bytes(b) => stream.write_all(b)?,
             Body::File { file, start, len } => {
                 file.seek(SeekFrom::Start(*start))?;
-                io::copy(&mut file.take(*len), &mut stream)?;
+                io::copy(&mut file.take(*len), stream)?;
             }
         }
     }
@@ -333,8 +414,9 @@ fn serve_static(
     target: &str,
     range: Option<&str>,
     if_none_match: Option<&str>,
+    accepts_gzip: bool,
 ) -> Response {
-    let not_found = || Response::text(404, "Not Found", "not found\n");
+    let not_found = || not_found_page(static_dir);
 
     let path = target.split(['?', '#']).next().unwrap_or("/");
     let Some(decoded) = percent_decode(path) else {
@@ -361,7 +443,21 @@ fn serve_static(
         file.push("index.html");
     }
 
-    let Ok(handle) = File::open(&file) else {
+    if !file.is_file() {
+        return not_found();
+    }
+    // A precompressed copy (`app.js.gz` beside `app.js`, made at build time)
+    // is sent to browsers that accept gzip. Range requests always get the
+    // original bytes, since ranges refer to them.
+    let gz = gzip_sibling(&file);
+    let send_gz = accepts_gzip && range.is_none() && gz.is_some();
+    let body_path = if send_gz {
+        gz.as_deref().unwrap_or(&file)
+    } else {
+        &file
+    };
+
+    let Ok(handle) = File::open(body_path) else {
         return not_found();
     };
     let (size, modified) = match handle.metadata() {
@@ -369,12 +465,23 @@ fn serve_static(
         _ => return not_found(),
     };
 
-    let etag = etag_for(size, modified);
+    let mut etag = etag_for(size, modified);
+    if send_gz {
+        // A different representation needs a different ETag.
+        etag.insert_str(etag.len() - 1, "-gz");
+    }
     let mut headers = vec![
         "Accept-Ranges: bytes".to_string(),
         cache_control(&file).to_string(),
         format!("ETag: {etag}"),
     ];
+    if gz.is_some() {
+        // Caches must keep the gzip and plain versions apart.
+        headers.push("Vary: Accept-Encoding".to_string());
+    }
+    if send_gz {
+        headers.push("Content-Encoding: gzip".to_string());
+    }
 
     // The browser already has this exact version: answer "not modified" with
     // no body, instead of sending the file again.
@@ -419,6 +526,50 @@ fn serve_static(
             headers,
         },
     }
+}
+
+/// The site's own `404.html` (at the top of the static folder) if it has
+/// one, so a mistyped link shows a real page; otherwise a short text message.
+fn not_found_page(static_dir: &Path) -> Response {
+    match std::fs::read(static_dir.join("404.html")) {
+        Ok(html) => Response {
+            status: 404,
+            reason: "Not Found",
+            content_type: "text/html; charset=utf-8",
+            body: Body::Bytes(html),
+            headers: vec!["Cache-Control: no-cache".to_string()],
+        },
+        Err(_) => Response::text(404, "Not Found", "not found\n"),
+    }
+}
+
+/// `path` with `.gz` appended, if that file exists.
+fn gzip_sibling(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(".gz");
+    let gz = path.with_file_name(name);
+    // Only a copy at least as new as the original: a stale `.gz` left over
+    // after the file was edited would otherwise serve the old content.
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (modified(&gz), modified(path)) {
+        (Some(gz_time), Some(orig_time)) if gz.is_file() && gz_time >= orig_time => Some(gz),
+        _ => None,
+    }
+}
+
+/// Whether an `Accept-Encoding` header value allows `coding` (or `*`),
+/// i.e. lists it without `q=0`.
+fn accepts_encoding(header: &str, coding: &str) -> bool {
+    header.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let name = parts.next().unwrap_or("");
+        let refused = parts.any(|p| {
+            p.strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q == 0.0)
+        });
+        (name.eq_ignore_ascii_case(coding) || name == "*") && !refused
+    })
 }
 
 /// A strong ETag from the file's size and modification time. Any deploy that
@@ -503,6 +654,10 @@ mod tests {
                 target: "/a.mp3".into(),
                 range: Some("bytes=0-9".into()),
                 if_none_match: None,
+                accepts_gzip: false,
+                user_agent: None,
+                referer: None,
+                forwarded_client: None,
             }
         );
         assert_eq!(
@@ -543,7 +698,7 @@ mod tests {
             "/..%2fCargo.toml",
             "/C:/Windows",
         ] {
-            assert_eq!(serve_static(dir, t, None, None).status, 404, "{t}");
+            assert_eq!(serve_static(dir, t, None, None, false).status, 404, "{t}");
         }
     }
 
@@ -606,7 +761,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.js"), b"let x = 1;").unwrap();
 
-        let first = serve_static(&dir, "/a.js", None, None);
+        let first = serve_static(&dir, "/a.js", None, None, false);
         assert_eq!(first.status, 200);
         let etag = first
             .headers
@@ -616,25 +771,166 @@ mod tests {
             .to_string();
 
         // Same version cached: 304 with no body, and the ETag again.
-        let again = serve_static(&dir, "/a.js", None, Some(&etag));
+        let again = serve_static(&dir, "/a.js", None, Some(&etag), false);
         assert_eq!((again.status, again.body.len()), (304, 0));
         assert!(again.headers.iter().any(|h| *h == format!("ETag: {etag}")));
         // Listed among others, weak, or *: still a match.
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some(&format!("\"x\", W/{etag}"))).status,
+            serve_static(
+                &dir,
+                "/a.js",
+                None,
+                Some(&format!("\"x\", W/{etag}")),
+                false
+            )
+            .status,
             304
         );
-        assert_eq!(serve_static(&dir, "/a.js", None, Some("*")).status, 304);
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some("*"), false).status,
+            304
+        );
         // A different version: the whole file.
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some("\"old\"")).status,
+            serve_static(&dir, "/a.js", None, Some("\"old\""), false).status,
             200
         );
 
         // Changing the file changes the ETag.
         std::fs::write(dir.join("a.js"), b"let x = 22;").unwrap();
-        assert_eq!(serve_static(&dir, "/a.js", None, Some(&etag)).status, 200);
+        assert_eq!(
+            serve_static(&dir, "/a.js", None, Some(&etag), false).status,
+            200
+        );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serves_precompressed_gzip_when_accepted() {
+        let dir = std::env::temp_dir().join(format!("rhs-gzip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js"), b"plain plain plain").unwrap();
+        std::fs::write(dir.join("a.js.gz"), b"GZ").unwrap();
+        std::fs::write(dir.join("b.js"), b"no gz here").unwrap();
+        let has = |r: &Response, h: &str| r.headers.iter().any(|x| x == h);
+
+        let gz = serve_static(&dir, "/a.js", None, None, true);
+        assert_eq!((gz.status, gz.body.len()), (200, 2));
+        assert_eq!(gz.content_type, "text/javascript; charset=utf-8");
+        assert!(has(&gz, "Content-Encoding: gzip") && has(&gz, "Vary: Accept-Encoding"));
+
+        let plain = serve_static(&dir, "/a.js", None, None, false);
+        assert_eq!((plain.status, plain.body.len()), (200, 17));
+        assert!(!has(&plain, "Content-Encoding: gzip") && has(&plain, "Vary: Accept-Encoding"));
+
+        // The two versions have different ETags.
+        let etag = |r: &Response| r.headers.iter().find(|h| h.starts_with("ETag")).cloned();
+        assert_ne!(etag(&gz), etag(&plain));
+
+        // Ranges always get the original bytes.
+        let part = serve_static(&dir, "/a.js", Some("bytes=0-4"), None, true);
+        assert_eq!(part.status, 206);
+        assert!(!has(&part, "Content-Encoding: gzip"));
+
+        // No .gz beside the file: the original, with no Vary.
+        let b = serve_static(&dir, "/b.js", None, None, true);
+        assert!(!has(&b, "Content-Encoding: gzip") && !has(&b, "Vary: Accept-Encoding"));
+
+        // A .gz older than the original (left over after an edit) is ignored.
+        std::fs::write(dir.join("c.js"), b"edited").unwrap();
+        std::fs::write(dir.join("c.js.gz"), b"OLD").unwrap();
+        let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(dir.join("c.js.gz"))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let c = serve_static(&dir, "/c.js", None, None, true);
+        assert_eq!(c.body.len(), 6);
+        assert!(!has(&c, "Content-Encoding: gzip"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn uses_the_sites_404_page() {
+        let dir = std::env::temp_dir().join(format!("rhs-404-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain = serve_static(&dir, "/missing", None, None, false);
+        assert_eq!(
+            (plain.status, plain.content_type),
+            (404, "text/plain; charset=utf-8")
+        );
+
+        std::fs::write(dir.join("404.html"), b"<h1>Lost?</h1>").unwrap();
+        let page = serve_static(&dir, "/missing", None, None, false);
+        assert_eq!(
+            (page.status, page.content_type),
+            (404, "text/html; charset=utf-8")
+        );
+        assert_eq!(page.body.len(), 14);
+        // Rejected paths get it too.
+        assert_eq!(
+            serve_static(&dir, "/../secret", None, None, false)
+                .body
+                .len(),
+            14
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_accept_encoding() {
+        assert!(accepts_encoding("gzip, deflate, br", "gzip"));
+        assert!(accepts_encoding("br;q=1.0, GZIP;q=0.5", "gzip"));
+        assert!(accepts_encoding("*", "gzip"));
+        assert!(!accepts_encoding("gzip;q=0", "gzip"));
+        assert!(!accepts_encoding("br, deflate", "gzip"));
+        assert!(!accepts_encoding("", "gzip"));
+    }
+
+    #[test]
+    fn reads_logging_headers() {
+        let req = "GET / HTTP/1.1\r\nUser-Agent:  Mozilla/5.0 \r\nReferer: https://www.linkedin.com/\r\nX-Forwarded-For: 1.2.3.4, 10.0.0.9\r\n\r\n";
+        let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
+        assert_eq!(head.user_agent.as_deref(), Some("Mozilla/5.0"));
+        assert_eq!(head.referer.as_deref(), Some("https://www.linkedin.com/"));
+        assert_eq!(head.forwarded_client.as_deref(), Some("10.0.0.9"));
+
+        // A long, made-up header can't push the load balancer's entry out.
+        let spoof = format!(
+            "GET / HTTP/1.1\r\nX-Forwarded-For: {}, 203.0.113.7\r\n\r\n",
+            "6.6.6.6, ".repeat(100)
+        );
+        let head = read_head(io::Cursor::new(spoof)).unwrap().unwrap();
+        assert_eq!(head.forwarded_client.as_deref(), Some("203.0.113.7"));
+
+        // Long values are cut, on a character boundary.
+        let long = format!("GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n", "é".repeat(400));
+        let head = read_head(io::Cursor::new(long)).unwrap().unwrap();
+        let ua = head.user_agent.unwrap();
+        assert!(ua.len() <= MAX_LOGGED_HEADER && ua.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn client_is_the_last_forwarded_address() {
+        // The client can put anything first; the proxy's entry is the last.
+        assert_eq!(
+            last_forwarded("6.6.6.6, 203.0.113.7").as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(
+            last_forwarded("203.0.113.7").as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(last_forwarded(" "), None);
+        assert_eq!(last_forwarded("1.2.3.4, "), None);
+
+        let peer = Some("10.0.0.1:5000".parse().unwrap());
+        assert_eq!(client_addr(Some("203.0.113.7"), peer), "203.0.113.7");
+        assert_eq!(client_addr(None, peer), "10.0.0.1");
+        assert_eq!(client_addr(None, None), "-");
     }
 
     #[test]
@@ -650,11 +946,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.webm"), b"0123456789").unwrap();
 
-        let full = serve_static(&dir, "/a.webm", None, None);
+        let full = serve_static(&dir, "/a.webm", None, None, false);
         assert_eq!((full.status, full.body.len()), (200, 10));
         assert_eq!(full.content_type, "audio/webm");
 
-        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None);
+        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None, false);
         assert_eq!((part.status, part.body.len()), (206, 4));
         assert!(
             part.headers
@@ -671,7 +967,7 @@ mod tests {
         }
 
         assert_eq!(
-            serve_static(&dir, "/a.webm", Some("bytes=50-"), None).status,
+            serve_static(&dir, "/a.webm", Some("bytes=50-"), None, false).status,
             416
         );
         std::fs::remove_dir_all(&dir).ok();
