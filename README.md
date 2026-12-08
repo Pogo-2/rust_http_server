@@ -130,6 +130,8 @@ config file. Every setting has a default, so `cargo run` works with no setup.
 | `POSTHOG_LOGS_ENDPOINT` | `https://us.i.posthog.com/i/v1/logs` | Where logs are sent. Use `https://eu.i.posthog.com/i/v1/logs` for EU Cloud. |
 | `OTEL_SERVICE_NAME` | `rust_http_server` | The `service.name` attached to every log in PostHog. |
 | `RUST_LOG`   | `info`           | Log level: `error`, `warn`, `info`, `debug` or `trace`.             |
+| `TRUSTED_PROXY_HOPS` | `1` | How many proxies in front of the server append to `X-Forwarded-For`: `1` for a load balancer, `2` with a CDN (e.g. Cloudflare's proxy) in front of that. Decides which entry is logged as `client`. |
+| `CANONICAL_HOST` | unset | The site's main host name, e.g. `example.com`. Requests for `www.example.com` get a `301` to the same path on `https://example.com`, so each page has one address (better for search engines and analytics). Other hosts, including the IP address health checks use, are served as usual. |
 
 ### How it works
 
@@ -189,15 +191,16 @@ structured fields you can filter on in PostHog:
 | `ms` | Time from accepting the connection to the last byte sent |
 | `gzip` | Whether a precompressed `.gz` file was sent |
 | `range` | The `Range` header, for media streaming |
-| `client` | The visitor's address: the last `X-Forwarded-For` entry (added by the load balancer), or the TCP peer if there's no proxy |
+| `client` | The visitor's address: the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` from the end (added by your proxies, not the client), or the TCP peer if there's no proxy |
 | `user_agent`, `referer` | Those request headers, cut to 256 bytes |
 | `sent` | `false` if the client disconnected before getting the whole response |
 
 Responses with status 500 and above are logged at `error` level, the rest at `info`.
 
-If you put a second proxy in front (for example the Cloudflare proxy), the last
-`X-Forwarded-For` entry becomes that proxy's address, so `client` shows the
-proxy rather than the visitor.
+Each proxy appends the address it got the request from, so with N proxies
+the visitor's address is N entries from the end. Set `TRUSTED_PROXY_HOPS` to
+the number of proxies: `1` (the default) for a load balancer alone, `2` once
+a CDN such as Cloudflare's proxy sits in front of it.
 
 ### Setup
 

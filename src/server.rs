@@ -2,8 +2,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// own thread, so a slow client doesn't block everyone else; at most
 /// `MAX_CONNECTIONS` are handled at once.
 pub fn run(config: &Config) -> std::io::Result<()> {
+    let _ = TRUSTED_PROXY_HOPS.set(config.trusted_proxy_hops);
+    let _ = CANONICAL_HOST.set(config.canonical_host.clone());
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
 
@@ -82,9 +84,11 @@ struct RequestHead {
     /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
     user_agent: Option<String>,
     referer: Option<String>,
-    /// The last `X-Forwarded-For` entry: the one the load balancer in front
-    /// of the server added. Earlier entries come from the client.
-    forwarded_client: Option<String>,
+    /// The `Host` header (truncated like the logged headers).
+    host: Option<String>,
+    /// The last few `X-Forwarded-For` entries (oldest first): the ones the
+    /// proxies in front of the server added. Earlier entries come from the client.
+    forwarded_tail: Vec<String>,
 }
 
 /// Longest header value copied into the request log.
@@ -100,19 +104,55 @@ fn for_log(value: &str) -> String {
     value[..end].to_string()
 }
 
-/// The last entry of an `X-Forwarded-For` value: the one the load balancer
-/// added. Earlier entries come from the client and can be made up. Taken
-/// before any truncation, so a long header can't push the real entry out.
-fn last_forwarded(value: &str) -> Option<String> {
-    let last = value.rsplit(',').next()?.trim();
-    (!last.is_empty()).then(|| for_log(last))
+/// The most proxies `TRUSTED_PROXY_HOPS` can name (and so the most
+/// `X-Forwarded-For` entries kept).
+pub const MAX_PROXY_HOPS: usize = 4;
+
+/// How many proxies in front of the server append to `X-Forwarded-For`:
+/// 1 for the Lightsail load balancer alone, 2 with Cloudflare's proxy in front
+/// of it too. Set once at startup from the config.
+static TRUSTED_PROXY_HOPS: OnceLock<usize> = OnceLock::new();
+
+/// The site's main host name (`CANONICAL_HOST`), if set. Set once at startup.
+static CANONICAL_HOST: OnceLock<Option<String>> = OnceLock::new();
+
+/// Where to send a request for the `www.` version of the canonical host: the
+/// same path on `https://<canonical>`. `None` for every other host (including
+/// health checks, which use an IP address), and for targets that aren't paths.
+fn www_redirect(host: Option<&str>, canonical: Option<&str>, target: &str) -> Option<String> {
+    let canonical = canonical?;
+    let host = host?.trim().trim_end_matches('.');
+    // Drop a port ("www.example.com:443"); host names never contain ':'.
+    let name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let bare = name.strip_prefix("www.")?;
+    if !bare.eq_ignore_ascii_case(canonical) || !target.starts_with('/') {
+        return None;
+    }
+    Some(format!("https://{canonical}{target}"))
 }
 
-/// The visitor's address for the log: the load balancer's `X-Forwarded-For`
-/// entry, or the TCP peer when there's no proxy in front.
-fn client_addr(forwarded_client: Option<&str>, peer: Option<std::net::SocketAddr>) -> String {
-    forwarded_client
-        .map(str::to_string)
+/// The last `MAX_PROXY_HOPS` entries of an `X-Forwarded-For` value, oldest
+/// first. Taken before any truncation, so a long made-up header can't push
+/// the proxies' entries out.
+fn forwarded_tail(value: &str) -> Vec<String> {
+    let mut tail: Vec<String> = value
+        .rsplit(',')
+        .map(str::trim)
+        .take(MAX_PROXY_HOPS)
+        .take_while(|e| !e.is_empty())
+        .map(for_log)
+        .collect();
+    tail.reverse();
+    tail
+}
+
+/// The visitor's address for the log. Each trusted proxy appends the address
+/// it got the request from, so with `hops` proxies the visitor is `hops`
+/// entries from the end. With fewer entries (a request that skipped a proxy),
+/// the oldest one any proxy added. With none, the TCP peer.
+fn client_addr(tail: &[String], hops: usize, peer: Option<std::net::SocketAddr>) -> String {
+    tail.get(tail.len().saturating_sub(hops.max(1)))
+        .cloned()
         .or_else(|| peer.map(|p| p.ip().to_string()))
         .unwrap_or_else(|| "-".to_string())
 }
@@ -137,7 +177,8 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     let mut accepts_gzip = false;
     let mut user_agent = None;
     let mut referer = None;
-    let mut forwarded_client = None;
+    let mut host = None;
+    let mut forwarded_tail_entries = Vec::new();
     let mut ended = false;
     loop {
         let mut line = String::new();
@@ -160,8 +201,10 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 user_agent = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("referer") {
                 referer = Some(for_log(value));
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(for_log(value));
             } else if name.eq_ignore_ascii_case("x-forwarded-for") {
-                forwarded_client = last_forwarded(value);
+                forwarded_tail_entries = forwarded_tail(value);
             }
         }
     }
@@ -179,7 +222,8 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         accepts_gzip,
         user_agent,
         referer,
-        forwarded_client,
+        host,
+        forwarded_tail: forwarded_tail_entries,
     }))
 }
 
@@ -244,7 +288,22 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
     let peer = stream.peer_addr().ok();
     let (head, mut response) = match read_head(BufReader::new(&stream)) {
         Ok(Ok(head)) => {
+            let canonical = CANONICAL_HOST.get().and_then(|c| c.as_deref());
+            let redirect = www_redirect(head.host.as_deref(), canonical, &head.target);
             let response = match head.method.as_str() {
+                "GET" | "HEAD" if redirect.is_some() => {
+                    let mut r = Response::text(
+                        301,
+                        "Moved Permanently",
+                        "moved permanently
+",
+                    );
+                    r.headers
+                        .push(format!("Location: {}", redirect.unwrap_or_default()));
+                    r.headers
+                        .push("Cache-Control: public, max-age=86400".to_string());
+                    r
+                }
                 "GET" | "HEAD" => serve_static(
                     static_dir,
                     &head.target,
@@ -266,7 +325,8 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_client: None,
+                host: None,
+                forwarded_tail: Vec::new(),
             },
             Response::text(
                 431,
@@ -295,7 +355,8 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
         .headers
         .iter()
         .any(|h| h == "Content-Encoding: gzip");
-    let client = client_addr(head.forwarded_client.as_deref(), peer);
+    let hops = TRUSTED_PROXY_HOPS.get().copied().unwrap_or(1);
+    let client = client_addr(&head.forwarded_tail, hops, peer);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     macro_rules! log_request {
         ($level:ident) => {
@@ -657,7 +718,8 @@ mod tests {
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
-                forwarded_client: None,
+                host: Some("x".into()),
+                forwarded_tail: Vec::new(),
             }
         );
         assert_eq!(
@@ -896,15 +958,19 @@ mod tests {
         let head = read_head(io::Cursor::new(req)).unwrap().unwrap();
         assert_eq!(head.user_agent.as_deref(), Some("Mozilla/5.0"));
         assert_eq!(head.referer.as_deref(), Some("https://www.linkedin.com/"));
-        assert_eq!(head.forwarded_client.as_deref(), Some("10.0.0.9"));
+        assert_eq!(head.forwarded_tail, ["1.2.3.4", "10.0.0.9"]);
 
         // A long, made-up header can't push the load balancer's entry out.
         let spoof = format!(
-            "GET / HTTP/1.1\r\nX-Forwarded-For: {}, 203.0.113.7\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-Forwarded-For: {}203.0.113.7\r\n\r\n",
             "6.6.6.6, ".repeat(100)
         );
         let head = read_head(io::Cursor::new(spoof)).unwrap().unwrap();
-        assert_eq!(head.forwarded_client.as_deref(), Some("203.0.113.7"));
+        assert_eq!(
+            head.forwarded_tail.last().map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(head.forwarded_tail.len(), MAX_PROXY_HOPS);
 
         // Long values are cut, on a character boundary.
         let long = format!("GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n", "é".repeat(400));
@@ -914,23 +980,52 @@ mod tests {
     }
 
     #[test]
-    fn client_is_the_last_forwarded_address() {
-        // The client can put anything first; the proxy's entry is the last.
+    fn redirects_www_to_the_canonical_host() {
+        let c = Some("example.com");
+        let to = |host, target| www_redirect(Some(host), c, target);
         assert_eq!(
-            last_forwarded("6.6.6.6, 203.0.113.7").as_deref(),
-            Some("203.0.113.7")
+            to("www.example.com", "/blog/?x=1"),
+            Some("https://example.com/blog/?x=1".into())
         );
         assert_eq!(
-            last_forwarded("203.0.113.7").as_deref(),
-            Some("203.0.113.7")
+            to("WWW.Example.com:443", "/"),
+            Some("https://example.com/".into())
         );
-        assert_eq!(last_forwarded(" "), None);
-        assert_eq!(last_forwarded("1.2.3.4, "), None);
+        assert_eq!(
+            to("www.example.com.", "/"),
+            Some("https://example.com/".into())
+        );
+        // Everything else is served as usual.
+        assert_eq!(to("example.com", "/"), None);
+        assert_eq!(to("172.26.0.5:8080", "/"), None); // a health check
+        assert_eq!(to("www.other.com", "/"), None);
+        assert_eq!(to("www.example.com.evil.com", "/"), None);
+        assert_eq!(to("www.example.com", "*"), None);
+        assert_eq!(www_redirect(None, c, "/"), None);
+        assert_eq!(www_redirect(Some("www.example.com"), None, "/"), None);
+    }
 
+    #[test]
+    fn client_is_the_entry_the_proxies_vouch_for() {
+        let tail = |v: &str| forwarded_tail(v);
         let peer = Some("10.0.0.1:5000".parse().unwrap());
-        assert_eq!(client_addr(Some("203.0.113.7"), peer), "203.0.113.7");
-        assert_eq!(client_addr(None, peer), "10.0.0.1");
-        assert_eq!(client_addr(None, None), "-");
+        // One proxy (the load balancer): the client can put anything first;
+        // the load balancer's entry is the last.
+        assert_eq!(
+            client_addr(&tail("6.6.6.6, 203.0.113.7"), 1, peer),
+            "203.0.113.7"
+        );
+        // Two proxies (Cloudflare, then the load balancer): Cloudflare's entry
+        // is the visitor, the last one is Cloudflare's own address.
+        let via_cf = tail("6.6.6.6, 203.0.113.7, 172.70.1.1");
+        assert_eq!(client_addr(&via_cf, 2, peer), "203.0.113.7");
+        // A request that skipped Cloudflare has only the load balancer's entry.
+        assert_eq!(client_addr(&tail("203.0.113.7"), 2, peer), "203.0.113.7");
+        // No header, or an empty one: the TCP peer.
+        assert_eq!(client_addr(&tail(" "), 1, peer), "10.0.0.1");
+        assert_eq!(client_addr(&[], 1, peer), "10.0.0.1");
+        assert_eq!(client_addr(&[], 1, None), "-");
+        assert!(tail("1.2.3.4, ").is_empty());
     }
 
     #[test]
