@@ -65,9 +65,11 @@ docker run --rm --init -p 8080:8080 -v /path/to/my-site:/app/static rust_http_se
 - **Paths:** `/` and any folder serve that folder's `index.html`. Query
   strings and `#fragments` are ignored. `..`, drive letters and backslashes
   are rejected, so requests can't escape the static folder.
-- **MIME types:** HTML, JS, CSS, JSON, WebAssembly, SVG, PNG, JPEG, WebP,
-  icons, WebM, M4A, MP3 and Ogg get their proper `Content-Type`. Anything
-  else is sent as `application/octet-stream`.
+- **MIME types:** HTML, JS, CSS, JSON, XML, PDF, web app manifests,
+  WebAssembly, fonts (WOFF, WOFF2), images (SVG, PNG, JPEG, WebP, AVIF, GIF,
+  icons), audio and video (WebM, M4A, MP3, Ogg, MP4), contact cards (`.vcf`)
+  and calendar files (`.ics`) get their proper `Content-Type`. Anything else
+  is sent as `application/octet-stream`.
 - **Range requests:** `Range: bytes=...` gets a `206 Partial Content`, which
   browsers rely on to stream and seek audio and video. Files are streamed
   from disk in chunks, never loaded into memory whole.
