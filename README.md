@@ -97,8 +97,12 @@ docker run --rm --init -p 8080:8080 rust_http_server
 - Settings can be overridden with `-e`, for example
   `docker run -e HTTP_ADDR=0.0.0.0:9000 -p 9000:9000 rust_http_server`, or in
   the `environment:` section of `compose.yaml`.
-- `--init` (or `init: true` in Compose) makes Ctrl+C and `docker stop` shut
-  the server down immediately.
+- **Stopping:** on Ctrl+C or SIGTERM (`docker stop`, or a deploy replacing
+  the container), the server stops accepting connections, gives open ones up
+  to 8 seconds to finish (a download, streaming audio), then exits, flushing
+  any buffered logs. Docker's own limit before it force-kills is 10 seconds.
+  `--init` (or `init: true` in Compose) is still recommended, so signals reach
+  the server as process 1's child.
 - **Sharing the image:** sites build on `rust_http_server:latest`, either from
   your local Docker or from the published image below.
 
