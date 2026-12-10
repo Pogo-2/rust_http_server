@@ -74,6 +74,11 @@ docker run --rm --init -p 8080:8080 -v /path/to/my-site:/app/static rust_http_se
 - **Caching:** audio and video (`.webm`, `.m4a`, `.mp3`, `.ogg`) may be
   cached by browsers for a week. Everything else is sent with
   `Cache-Control: no-cache`, so changes show up on the next refresh.
+- **Revalidation:** every file carries an `ETag` (from its size and
+  modification time) and a `Last-Modified` date. A browser that sends back a
+  matching `If-None-Match`, or an `If-Modified-Since` no older than the file,
+  gets a `304 Not Modified` with no body. When both are sent, the ETag wins
+  (RFC 9110).
 - **Concurrency:** each connection gets its own thread.
 
 ## Docker

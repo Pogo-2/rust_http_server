@@ -79,6 +79,8 @@ struct RequestHead {
     range: Option<String>,
     /// The `If-None-Match` header: ETags the browser already has cached.
     if_none_match: Option<String>,
+    /// The `If-Modified-Since` header: the version date the client has cached.
+    if_modified_since: Option<String>,
     /// Whether `Accept-Encoding` allows gzip.
     accepts_gzip: bool,
     /// For the request log only (truncated to `MAX_LOGGED_HEADER` bytes).
@@ -174,6 +176,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
     }
     let mut range = None;
     let mut if_none_match = None;
+    let mut if_modified_since = None;
     let mut accepts_gzip = false;
     let mut user_agent = None;
     let mut referer = None;
@@ -195,6 +198,8 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
                 range = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("if-none-match") {
                 if_none_match = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("if-modified-since") {
+                if_modified_since = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("accept-encoding") {
                 accepts_gzip = accepts_encoding(value, "gzip");
             } else if name.eq_ignore_ascii_case("user-agent") {
@@ -219,6 +224,7 @@ fn read_head(reader: impl BufRead) -> io::Result<Result<RequestHead, HeadError>>
         target: parts.next().unwrap_or("-").to_string(),
         range,
         if_none_match,
+        if_modified_since,
         accepts_gzip,
         user_agent,
         referer,
@@ -292,12 +298,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
             let redirect = www_redirect(head.host.as_deref(), canonical, &head.target);
             let response = match head.method.as_str() {
                 "GET" | "HEAD" if redirect.is_some() => {
-                    let mut r = Response::text(
-                        301,
-                        "Moved Permanently",
-                        "moved permanently
-",
-                    );
+                    let mut r = Response::text(301, "Moved Permanently", "moved permanently\n");
                     r.headers
                         .push(format!("Location: {}", redirect.unwrap_or_default()));
                     r.headers
@@ -310,6 +311,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                     head.range.as_deref(),
                     head.if_none_match.as_deref(),
                     head.accepts_gzip,
+                    head.if_modified_since.as_deref(),
                 ),
                 _ => Response::text(405, "Method Not Allowed", "method not allowed\n"),
             };
@@ -322,6 +324,7 @@ fn handle_connection(mut stream: TcpStream, static_dir: &Path) -> io::Result<()>
                 target: "-".to_string(),
                 range: None,
                 if_none_match: None,
+                if_modified_since: None,
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
@@ -476,6 +479,7 @@ fn serve_static(
     range: Option<&str>,
     if_none_match: Option<&str>,
     accepts_gzip: bool,
+    if_modified_since: Option<&str>,
 ) -> Response {
     let not_found = || not_found_page(static_dir);
 
@@ -536,6 +540,9 @@ fn serve_static(
         cache_control(&file).to_string(),
         format!("ETag: {etag}"),
     ];
+    if let Some(modified) = modified {
+        headers.push(format!("Last-Modified: {}", http_date(modified)));
+    }
     if gz.is_some() {
         // Caches must keep the gzip and plain versions apart.
         headers.push("Vary: Accept-Encoding".to_string());
@@ -545,8 +552,18 @@ fn serve_static(
     }
 
     // The browser already has this exact version: answer "not modified" with
-    // no body, instead of sending the file again.
-    if if_none_match.is_some_and(|h| etag_matches(h, &etag)) {
+    // no body, instead of sending the file again. If-None-Match (ETags) wins
+    // when both are sent (RFC 9110 §13.1.3); otherwise a client that only
+    // knows the date (feed readers, crawlers, some caches) can use that.
+    let fresh = match (if_none_match, if_modified_since) {
+        (Some(h), _) => etag_matches(h, &etag),
+        (None, Some(since)) => match (parse_http_date(since), modified) {
+            (Some(since), Some(modified)) => unix_secs(modified) <= since,
+            _ => false,
+        },
+        (None, None) => false,
+    };
+    if fresh {
         return Response {
             status: 304,
             reason: "Not Modified",
@@ -633,6 +650,80 @@ fn accepts_encoding(header: &str, coding: &str) -> bool {
     })
 }
 
+/// Whole seconds since the Unix epoch (0 for times before it).
+fn unix_secs(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]; // 1970-01-01 was a Thursday
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// (year, month 1-12, day 1-31) for a count of days since 1970-01-01
+/// (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Days since 1970-01-01 for a civil date (the inverse of `civil_from_days`).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// An HTTP date (IMF-fixdate, RFC 9110 §5.6.7): "Sun, 06 Nov 1994 08:49:37 GMT".
+fn http_date(t: std::time::SystemTime) -> String {
+    let secs = unix_secs(t);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{}, {d:02} {} {y} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[days.rem_euclid(7) as usize],
+        MONTHS[m as usize - 1],
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// Seconds since the epoch for an IMF-fixdate. Other (obsolete) date formats,
+/// or anything malformed, give `None`, and the header is then ignored.
+fn parse_http_date(s: &str) -> Option<i64> {
+    let mut parts = s.split_whitespace();
+    let _weekday = parts.next()?.strip_suffix(',')?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, min, sec) = (hms.next()??, hms.next()??, hms.next()??);
+    if parts.next()? != "GMT"
+        || parts.next().is_some()
+        || !(1..=31).contains(&day)
+        || h > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + h * 3600 + min * 60 + sec)
+}
+
 /// A strong ETag from the file's size and modification time. Any deploy that
 /// changes a file (or just rewrites it) changes its ETag.
 fn etag_for(size: u64, modified: Option<std::time::SystemTime>) -> String {
@@ -715,6 +806,7 @@ mod tests {
                 target: "/a.mp3".into(),
                 range: Some("bytes=0-9".into()),
                 if_none_match: None,
+                if_modified_since: None,
                 accepts_gzip: false,
                 user_agent: None,
                 referer: None,
@@ -760,7 +852,11 @@ mod tests {
             "/..%2fCargo.toml",
             "/C:/Windows",
         ] {
-            assert_eq!(serve_static(dir, t, None, None, false).status, 404, "{t}");
+            assert_eq!(
+                serve_static(dir, t, None, None, false, None).status,
+                404,
+                "{t}"
+            );
         }
     }
 
@@ -818,12 +914,83 @@ mod tests {
     }
 
     #[test]
+    fn formats_and_parses_http_dates() {
+        use std::time::{Duration, UNIX_EPOCH};
+        // The example in RFC 9110 §5.6.7.
+        let t = UNIX_EPOCH + Duration::from_secs(784_111_777);
+        assert_eq!(http_date(t), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(http_date(UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
+        // Round trips across leap days and century rules.
+        for secs in [0, 951_782_400, 1_709_164_799, 4_107_542_400, 1_765_197_296] {
+            let t = UNIX_EPOCH + Duration::from_secs(secs);
+            assert_eq!(
+                parse_http_date(&http_date(t)),
+                Some(secs as i64),
+                "{}",
+                http_date(t)
+            );
+        }
+        assert_eq!(
+            http_date(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "Tue, 29 Feb 2000 00:00:00 GMT"
+        );
+        // Obsolete formats and junk are ignored, not misread.
+        for bad in [
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Nov 1994 08:49:37 PST",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
+            "",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn answers_not_modified_for_a_fresh_if_modified_since() {
+        let dir = std::env::temp_dir().join(format!("rhs-ims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.css"), "body{}").unwrap();
+
+        let first = serve_static(&dir, "/a.css", None, None, false, None);
+        let last_modified = first
+            .headers
+            .iter()
+            .find_map(|h| h.strip_prefix("Last-Modified: "))
+            .expect("a Last-Modified header")
+            .to_string();
+        let ims = |since: &str| serve_static(&dir, "/a.css", None, None, false, Some(since)).status;
+
+        assert_eq!(ims(&last_modified), 304, "unchanged since that date");
+        assert_eq!(ims("Fri, 31 Dec 9999 23:59:59 GMT"), 304);
+        assert_eq!(ims("Thu, 01 Jan 1970 00:00:00 GMT"), 200, "changed since");
+        assert_eq!(ims("not a date"), 200, "unparseable: ignored");
+        // If-None-Match wins when both are sent: a stale ETag means 200, even
+        // with a fresh date.
+        let both = serve_static(
+            &dir,
+            "/a.css",
+            None,
+            Some("\"old\""),
+            false,
+            Some(&last_modified),
+        );
+        assert_eq!(both.status, 200);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn answers_not_modified_for_a_cached_etag() {
         let dir = std::env::temp_dir().join(format!("rhs-etag-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.js"), b"let x = 1;").unwrap();
 
-        let first = serve_static(&dir, "/a.js", None, None, false);
+        let first = serve_static(&dir, "/a.js", None, None, false, None);
         assert_eq!(first.status, 200);
         let etag = first
             .headers
@@ -833,7 +1000,7 @@ mod tests {
             .to_string();
 
         // Same version cached: 304 with no body, and the ETag again.
-        let again = serve_static(&dir, "/a.js", None, Some(&etag), false);
+        let again = serve_static(&dir, "/a.js", None, Some(&etag), false, None);
         assert_eq!((again.status, again.body.len()), (304, 0));
         assert!(again.headers.iter().any(|h| *h == format!("ETag: {etag}")));
         // Listed among others, weak, or *: still a match.
@@ -843,25 +1010,26 @@ mod tests {
                 "/a.js",
                 None,
                 Some(&format!("\"x\", W/{etag}")),
-                false
+                false,
+                None
             )
             .status,
             304
         );
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some("*"), false).status,
+            serve_static(&dir, "/a.js", None, Some("*"), false, None).status,
             304
         );
         // A different version: the whole file.
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some("\"old\""), false).status,
+            serve_static(&dir, "/a.js", None, Some("\"old\""), false, None).status,
             200
         );
 
         // Changing the file changes the ETag.
         std::fs::write(dir.join("a.js"), b"let x = 22;").unwrap();
         assert_eq!(
-            serve_static(&dir, "/a.js", None, Some(&etag), false).status,
+            serve_static(&dir, "/a.js", None, Some(&etag), false, None).status,
             200
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -876,12 +1044,12 @@ mod tests {
         std::fs::write(dir.join("b.js"), b"no gz here").unwrap();
         let has = |r: &Response, h: &str| r.headers.iter().any(|x| x == h);
 
-        let gz = serve_static(&dir, "/a.js", None, None, true);
+        let gz = serve_static(&dir, "/a.js", None, None, true, None);
         assert_eq!((gz.status, gz.body.len()), (200, 2));
         assert_eq!(gz.content_type, "text/javascript; charset=utf-8");
         assert!(has(&gz, "Content-Encoding: gzip") && has(&gz, "Vary: Accept-Encoding"));
 
-        let plain = serve_static(&dir, "/a.js", None, None, false);
+        let plain = serve_static(&dir, "/a.js", None, None, false, None);
         assert_eq!((plain.status, plain.body.len()), (200, 17));
         assert!(!has(&plain, "Content-Encoding: gzip") && has(&plain, "Vary: Accept-Encoding"));
 
@@ -890,12 +1058,12 @@ mod tests {
         assert_ne!(etag(&gz), etag(&plain));
 
         // Ranges always get the original bytes.
-        let part = serve_static(&dir, "/a.js", Some("bytes=0-4"), None, true);
+        let part = serve_static(&dir, "/a.js", Some("bytes=0-4"), None, true, None);
         assert_eq!(part.status, 206);
         assert!(!has(&part, "Content-Encoding: gzip"));
 
         // No .gz beside the file: the original, with no Vary.
-        let b = serve_static(&dir, "/b.js", None, None, true);
+        let b = serve_static(&dir, "/b.js", None, None, true, None);
         assert!(!has(&b, "Content-Encoding: gzip") && !has(&b, "Vary: Accept-Encoding"));
 
         // A .gz older than the original (left over after an edit) is ignored.
@@ -908,7 +1076,7 @@ mod tests {
             .unwrap()
             .set_modified(an_hour_ago)
             .unwrap();
-        let c = serve_static(&dir, "/c.js", None, None, true);
+        let c = serve_static(&dir, "/c.js", None, None, true, None);
         assert_eq!(c.body.len(), 6);
         assert!(!has(&c, "Content-Encoding: gzip"));
         std::fs::remove_dir_all(&dir).ok();
@@ -919,14 +1087,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rhs-404-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let plain = serve_static(&dir, "/missing", None, None, false);
+        let plain = serve_static(&dir, "/missing", None, None, false, None);
         assert_eq!(
             (plain.status, plain.content_type),
             (404, "text/plain; charset=utf-8")
         );
 
         std::fs::write(dir.join("404.html"), b"<h1>Lost?</h1>").unwrap();
-        let page = serve_static(&dir, "/missing", None, None, false);
+        let page = serve_static(&dir, "/missing", None, None, false, None);
         assert_eq!(
             (page.status, page.content_type),
             (404, "text/html; charset=utf-8")
@@ -934,7 +1102,7 @@ mod tests {
         assert_eq!(page.body.len(), 14);
         // Rejected paths get it too.
         assert_eq!(
-            serve_static(&dir, "/../secret", None, None, false)
+            serve_static(&dir, "/../secret", None, None, false, None)
                 .body
                 .len(),
             14
@@ -1041,11 +1209,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.webm"), b"0123456789").unwrap();
 
-        let full = serve_static(&dir, "/a.webm", None, None, false);
+        let full = serve_static(&dir, "/a.webm", None, None, false, None);
         assert_eq!((full.status, full.body.len()), (200, 10));
         assert_eq!(full.content_type, "audio/webm");
 
-        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None, false);
+        let mut part = serve_static(&dir, "/a.webm", Some("bytes=2-5"), None, false, None);
         assert_eq!((part.status, part.body.len()), (206, 4));
         assert!(
             part.headers
@@ -1062,7 +1230,7 @@ mod tests {
         }
 
         assert_eq!(
-            serve_static(&dir, "/a.webm", Some("bytes=50-"), None, false).status,
+            serve_static(&dir, "/a.webm", Some("bytes=50-"), None, false, None).status,
             416
         );
         std::fs::remove_dir_all(&dir).ok();
