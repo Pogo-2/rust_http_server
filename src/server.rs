@@ -666,14 +666,22 @@ fn content_type(path: &Path) -> &'static str {
         Some("pdf") => "application/pdf",
         Some("webmanifest") => "application/manifest+json",
         Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        // Contact cards and calendar invites: phones open these in Contacts
+        // or Calendar instead of downloading a mystery file.
+        Some("vcf") => "text/vcard; charset=utf-8",
+        Some("ics") => "text/calendar; charset=utf-8",
         // Browsers require this exact type for WebAssembly.instantiateStreaming.
         Some("wasm") => "application/wasm",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("gif") => "image/gif",
         Some("ico") => "image/x-icon",
         Some("webm") => "audio/webm",
+        Some("mp4") => "video/mp4",
         Some("m4a") => "audio/mp4",
         Some("mp3") => "audio/mpeg",
         Some("ogg") => "audio/ogg",
@@ -804,6 +812,16 @@ mod tests {
             "application/manifest+json"
         );
         assert_eq!(content_type(Path::new("font.woff2")), "font/woff2");
+        assert_eq!(
+            content_type(Path::new("me.vcf")),
+            "text/vcard; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(Path::new("talk.ICS")),
+            "text/calendar; charset=utf-8"
+        );
+        assert_eq!(content_type(Path::new("shot.avif")), "image/avif");
+        assert_eq!(content_type(Path::new("demo.mp4")), "video/mp4");
     }
 
     #[test]
