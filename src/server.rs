@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,17 +22,38 @@ const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a single write may block on a client that has stopped reading.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// On SIGTERM (a deploy replacing the container) or Ctrl+C: how long to let
+/// open connections finish before exiting. Docker waits 10 s before SIGKILL.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
-/// Start the server and handle connections until the process exits.
+/// Start the server and handle connections until it's asked to stop.
 ///
 /// Serves files from `config.static_dir`. Each connection is handled on its
 /// own thread, so a slow client doesn't block everyone else; at most
 /// `MAX_CONNECTIONS` are handled at once.
+///
+/// On SIGTERM or Ctrl+C it stops accepting, gives open connections up to
+/// `SHUTDOWN_GRACE` to finish (a PDF download, streaming audio), then returns,
+/// so `main` can flush buffered logs.
 pub fn run(config: &Config) -> std::io::Result<()> {
     let _ = TRUSTED_PROXY_HOPS.set(config.trusted_proxy_hops);
     let _ = CANONICAL_HOST.set(config.canonical_host.clone());
     let listener = TcpListener::bind(&config.addr)?;
     info!(addr = %config.addr, "listening on http://{}", config.addr);
+
+    // The signal handler sets this flag, then connects to the listener once
+    // so the blocking accept() wakes up and sees it.
+    let stopping = Arc::new(AtomicBool::new(false));
+    {
+        let stopping = Arc::clone(&stopping);
+        let wake = wake_address(listener.local_addr()?);
+        if let Err(e) = ctrlc::set_handler(move || {
+            stopping.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+        }) {
+            warn!(error = %e, "can't handle shutdown signals; stopping will be abrupt");
+        }
+    }
 
     let static_dir = Arc::new(config.static_dir.clone());
     if !static_dir.is_dir() {
@@ -41,6 +62,9 @@ pub fn run(config: &Config) -> std::io::Result<()> {
 
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         match stream {
             Ok(mut stream) => {
                 // Timeouts apply to every read and write on this connection.
@@ -67,7 +91,35 @@ pub fn run(config: &Config) -> std::io::Result<()> {
             Err(e) => error!(error = %e, "accept error"),
         }
     }
+
+    let open = active.load(Ordering::SeqCst);
+    info!(
+        open,
+        "shutting down: no new connections; letting open ones finish"
+    );
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    while active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let left = active.load(Ordering::SeqCst);
+    if left > 0 {
+        warn!(left, "stopped with connections still open");
+    } else {
+        info!("stopped cleanly");
+    }
     Ok(())
+}
+
+/// Where to connect to wake our own accept(): the listener's address, with
+/// a wildcard (0.0.0.0, ::) replaced by loopback, which a client can connect to.
+fn wake_address(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    std::net::SocketAddr::new(ip, addr.port())
 }
 
 /// The parts of a request this server uses.
@@ -977,6 +1029,14 @@ mod tests {
         let head = read_head(io::Cursor::new(long)).unwrap().unwrap();
         let ua = head.user_agent.unwrap();
         assert!(ua.len() <= MAX_LOGGED_HEADER && ua.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn wakes_accept_on_loopback_for_wildcard_listeners() {
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert_eq!(wake_address(at("0.0.0.0:8080")), at("127.0.0.1:8080"));
+        assert_eq!(wake_address(at("[::]:8080")), at("[::1]:8080"));
+        assert_eq!(wake_address(at("10.0.0.5:80")), at("10.0.0.5:80"));
     }
 
     #[test]
